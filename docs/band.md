@@ -44,6 +44,26 @@ the range. The MIDI file's own stand-ins for the singer (a voice track doubling 
 instrument doubling it keeps only its own playing. The recording, its stems and the measurements stay
 in the song's folder in `public/shows/` (gitignored); the video's voices are all CHIMERA's.
 
+## From a recording alone (a cappella)
+
+Choosing a recording of the song you have on **Make** builds the band from the record with no MIDI
+file (`POST /band/acappella`, `tools/band-stems.py` then `tools/recording-to-band.ts`):
+
+1. Demucs splits vocals, drums, bass and the rest. A karaoke model splits the vocals into lead and
+   backing.
+2. The lead: its words timed as in *Match a recording*, its pitch by pyin. A syllable is moved an
+   octave only when it lands about an octave from the notes before it (a pitch-tracker slip), so a
+   chorus that leaps up stays up.
+3. Harmonies: Basic Pitch's notes from the backing stem and from the whole vocal stem (a mono mix's
+   blended harmonies stay mostly in the lead stem), less the lead's own pitch class, dealt to up to
+   three voices. They sing the lead's words where they move with it, else "ooh", in the lead's kind
+   of voice when it reaches the notes.
+4. Bass: a voice singing "dum" from the bass stem's pitch and onsets. Drums: a beatbox part.
+5. **Compare with the record** plays 10 s of the record and then the heads' same 10 s
+   (`videos/compare.mp3`).
+
+The song runs at 240 BPM so every part keeps the record's own timing to 31 ms.
+
 ## What Make does
 
 `tools/band-plugin.ts` (the dev server's `/band/*` routes) and `tools/band.ts` (the CLI), with

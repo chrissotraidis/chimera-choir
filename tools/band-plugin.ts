@@ -14,6 +14,12 @@
  *                                     body: a clip made frame by frame (H.264, no sound): the parts'
  *                                     tracks are mixed under it at `gains`; answers { url } of it made
  *   POST /band/video?id=…&name=…      body: a clip the page recorded live; answers { url } of it remade
+ *   POST /band/acappella?title=…&name=…
+ *                                     body: a recording of the song (one you have): every part is
+ *                                     measured from it (tools/band-stems.py), no MIDI file; answers
+ *                                     { id, warnings, compare } (compare: the A/B below)
+ *   POST /band/compare?id=…           ten seconds of the record from where the lead comes in, a pause,
+ *                                     then the same ten seconds sung by the heads; answers { url }
  *   POST /band/align?id=…&name=…      body: a recording of the song (one you have); measured
  *                                     (tools/band-align.py) so the lead sings as it does there,
  *                                     then the song is made again and sung; answers { warnings }
@@ -253,6 +259,67 @@ async function align(req: IncomingMessage, id: string, name: string): Promise<un
   return imported;
 }
 
+/**
+ * Ten seconds of the record from where the lead first sings, 0.6 s of silence, then the same ten
+ * seconds as the heads sing them (the parts mixed at their song.json volumes, as the page plays them):
+ * to hear at once how near the band is before making a video. The heads' tracks start 0.3 s in (t0).
+ */
+async function compare(id: string): Promise<{ url: string }> {
+  const dir = join(SHOWS, id);
+  const recording = (await readdir(dir)).find((f) => /^recording\.\w+$/.test(f) && !f.endsWith(".json"));
+  if (!recording) throw new Error("this song has no recording to compare with");
+  const show = JSON.parse(await readFile(join(dir, "show.json"), "utf8")) as { voices: { audio: string }[] };
+  const song = JSON.parse(await readFile(join(dir, "song.json"), "utf8")) as { bpm: number; parts: { gain?: number; notes?: string }[] };
+  // where the lead first sings: its first note, in seconds
+  const first = (song.parts[0].notes ?? "").split(/[\s|]+/).filter(Boolean);
+  let beats = 0;
+  for (const tok of first) {
+    if (!tok.startsWith("r:")) break;
+    beats += Number(tok.slice(2));
+  }
+  const from = Math.max(0, (beats * 60) / song.bpm - 0.5);
+  await mkdir(join(dir, "videos"), { recursive: true });
+  const out = join(dir, "videos", "compare.mp3");
+  const tracks = show.voices.flatMap((v) => ["-i", join(dir, v.audio)]);
+  const n = show.voices.length;
+  const levels = show.voices.map((_, i) => "[" + (i + 1) + ":a]volume=" + (song.parts[i]?.gain ?? 1) * MASTER + "[v" + i + "]").join(";");
+  const graph =
+    "[0:a]atrim=" + from + ":" + (from + 10) + ",asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,loudnorm=I=-16[rec];" +
+    levels + ";" + show.voices.map((_, i) => "[v" + i + "]").join("") + "amix=inputs=" + n + ":normalize=0,atrim=" + (from + 0.3) + ":" + (from + 10.3) +
+    ",asetpts=PTS-STARTPTS,alimiter=limit=0.9,aresample=48000,aformat=channel_layouts=stereo,loudnorm=I=-16[band];" +
+    "anullsrc=r=48000:cl=stereo,atrim=0:0.6[gap];[rec][gap][band]concat=n=3:v=0:a=1[out]";
+  await ffmpeg(["-i", join(dir, recording), ...tracks, "-filter_complex", graph, "-map", "[out]", "-b:a", "192k", out]);
+  return { url: "/shows/" + id + "/videos/compare.mp3" };
+}
+
+/**
+ * An a cappella band from a recording the user has, every part measured from it: a new song folder,
+ * its timed lyrics found by the song's name (the lead's words come from them), the recording measured
+ * (tools/band-stems.py), the parts made (tools/recording-to-band.ts) and sung, and the A/B made.
+ */
+async function acappella(req: IncomingMessage, q: URLSearchParams): Promise<unknown> {
+  if (!(await exists(ALIGN_PYTHON))) throw new Error("making a song from a recording needs its tools: run tools/band-align-setup.sh");
+  const title = (q.get("title") || "Song").trim();
+  const ext = ((q.get("name") ?? "").match(/\.(mp3|m4a|wav|aiff?|flac|aac|ogg)$/i)?.[1] ?? "mp3").toLowerCase();
+  const id = await newId(title);
+  const dir = join(SHOWS, id);
+  await mkdir(dir, { recursive: true });
+  const recording = join(dir, "recording." + ext);
+  await writeFile(recording, await body(req));
+  const seconds = await new Promise<number>((ok, fail) =>
+    execFile("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", recording], (err, text) => (err ? fail(new Error("that isn't an audio file ffmpeg can read")) : ok(Number(text)))),
+  );
+  await band(["lyrics", id, "--search", title, "--seconds", String(seconds)]);
+  await new Promise<void>((ok, fail) =>
+    execFile(ALIGN_PYTHON, ["tools/band-stems.py", recording, join(dir, "timed-lyrics.json"), join(dir, "stems.json"), "--work", join(dir, "recording")], { cwd: ROOT, maxBuffer: 1 << 26 }, (err, _out, stderr) =>
+      err ? fail(new Error(stderr.trim().split("\n").slice(-3).join(" ") || err.message)) : ok(),
+    ),
+  );
+  const made = (await band(["acappella", id, "--title", title])) as { warnings: string[] };
+  await band(["render", id]);
+  return { id, warnings: made.warnings, compare: (await compare(id)).url };
+}
+
 export function bandRoutes(): Plugin {
   const busy = new Set<string>();
   return {
@@ -287,6 +354,8 @@ export function bandRoutes(): Plugin {
         if (req.method === "GET" && url.pathname === "/search") return run(search(q.get("q") ?? ""));
         if (req.method === "POST" && url.pathname === "/import") return run(importSong(req, q));
         if (req.method === "POST" && url.pathname === "/make") return run(makeSong(q));
+        if (req.method === "POST" && url.pathname === "/acappella") return run(acappella(req, q));
+        if (req.method === "POST" && url.pathname === "/compare" && /^[\w-]+$/.test(id)) return run(compare(id));
         if (req.method === "POST" && url.pathname === "/align" && /^[\w-]+$/.test(id)) return run(align(req, id, q.get("name") ?? ""));
         if (req.method === "POST" && url.pathname === "/video" && /^[\w-]+$/.test(id) && /^[\w-]+$/.test(q.get("name") ?? "")) return run(video(req, id, q.get("name")!, q));
         if (req.method === "POST" && url.pathname === "/render" && /^[\w-]+$/.test(id)) {

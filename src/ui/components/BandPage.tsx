@@ -310,6 +310,8 @@ function download(href: string, name: string) {
 function SongPicker(props: { current: string; disabled: boolean; home?: boolean }) {
   const [songs, setSongs] = useState<{ id: string; title: string }[]>([]);
   const [name, setName] = useState("");
+  /** a recording of the song the user has: with one, the song is made from it (voices only), not from MIDI */
+  const [record, setRecord] = useState<File | null>(null);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<{ name: string; url: string }[]>([]);
   const [harmonies, setHarmonies] = useState<"0" | "1" | "2" | "3">("0");
@@ -337,7 +339,11 @@ function SongPicker(props: { current: string; disabled: boolean; home?: boolean 
   /** POST a song-making request; on success the page opens the new song */
   async function make(route: string, params: Record<string, string>, body?: File) {
     setBusy(true);
-    setStatus("Finding the song's MIDI, making its parts and singing them. A whole song takes a minute or two.");
+    setStatus(
+      route === "acappella"
+        ? "Measuring your recording (separating the voices, bass and drums; finding each word and note) and singing every part. A few minutes."
+        : "Finding the song's MIDI, making its parts and singing them. A whole song takes a minute or two.",
+    );
     const q = new URLSearchParams({ ...params, harmonies, start: String(start), length: String(length) });
     try {
       const r = await fetch("/band/" + route + "?" + q, { method: "POST", body });
@@ -372,7 +378,8 @@ function SongPicker(props: { current: string; disabled: boolean; home?: boolean 
         className="band-search band-make"
         onSubmit={(e) => {
           e.preventDefault();
-          make("make", { q: name });
+          if (record) make("acappella", { title: name, name: record.name }, record);
+          else make("make", { q: name });
         }}
       >
         <input type="text" aria-label="Song to make" placeholder="A song's name, like Paperback Writer" value={name} onChange={(e) => setName(e.target.value)} disabled={off} autoFocus={props.home} />
@@ -380,6 +387,10 @@ function SongPicker(props: { current: string; disabled: boolean; home?: boolean 
           {busy ? "Making " + clock(seconds) : "Make"}
         </button>
       </form>
+      <label className="band-file">
+        Recording of the song you have (optional: every part is then taken from it, voices only)
+        <input type="file" accept="audio/*,.mp3,.m4a,.wav,.aif,.aiff,.flac" disabled={off} onChange={(e) => setRecord(e.target.files?.[0] ?? null)} />
+      </label>
       <div className="band-song band-options">
         <label>
           Added harmonies
@@ -472,6 +483,8 @@ function BandSongPage(props: { id: string }) {
   const [progress, setProgress] = useState<number | null>(null);
   /** what a long job is doing, while it does it */
   const [notice, setNotice] = useState<string | null>(null);
+  /** the A/B of the record and the heads, once made */
+  const [comparison, setComparison] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [, setTick] = useState(0);
   const headsRef = useRef<HTMLElement>(null);
@@ -554,6 +567,22 @@ function BandSongPage(props: { id: string }) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setNotice(null);
+      setBusy(false);
+    }
+  }
+
+  /** Ten seconds of the record, then the same ten seconds sung by the heads, to judge before a video. */
+  async function compareWithRecord() {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await fetch("/band/compare?id=" + encodeURIComponent(props.id), { method: "POST" });
+      const answer = (await r.json()) as { url?: string; error?: string };
+      if (!r.ok || !answer.url) throw new Error(answer.error ?? r.statusText);
+      setComparison(answer.url + "?" + Date.now());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
       setBusy(false);
     }
   }
@@ -758,6 +787,14 @@ function BandSongPage(props: { id: string }) {
                 <input type="file" accept="audio/*,.mp3,.m4a,.wav,.aif,.aiff,.flac" disabled={busy || !!recording} onChange={(e) => e.target.files?.[0] && matchRecording(e.target.files[0])} />
               </label>
               {notice && <p className="band-hint">{notice}</p>}
+              {song.source?.includes("recording") && (
+                <div className="band-song">
+                  <button className="primary" disabled={busy || !!recording} onClick={compareWithRecord}>
+                    Compare with the record
+                  </button>
+                  {comparison && <audio controls autoPlay src={comparison} aria-label="The record, then the heads" />}
+                </div>
+              )}
               {song.warnings?.map((w) => (
                 <p key={w} className="band-error">
                   {w}

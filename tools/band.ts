@@ -27,6 +27,11 @@
  *                                                 (apart: Bun crashes running the renders in the
  *                                                 process that loaded the engine's wasm)
  *   bun tools/band.ts pick <folder>               rate the MIDI files in a folder for singing, best first
+ *   bun tools/band.ts acappella <id> [--title t]  make song.json from public/shows/<id>/stems.json
+ *                                                 (tools/band-stems.py: a recording measured), every
+ *                                                 part from the record (tools/recording-to-band.ts)
+ *   bun tools/band.ts lyrics <id> --search q --seconds s
+ *                                                 find the song's timed lyrics (timed-lyrics.json)
  * Each prints its result as JSON (the show, or the import's warnings); an error goes to stderr.
  * The dev server runs these for the band page (tools/band-plugin.ts).
  */
@@ -36,6 +41,7 @@ import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { Midi } from "@tonejs/midi";
 import { midiToSong, rateMidi, type Alignment } from "./midi-to-band.ts";
+import { recordingToSong, type Stems } from "./recording-to-band.ts";
 
 export interface BandPart {
   name: string;
@@ -56,6 +62,8 @@ export interface BandSong {
   warnings?: string[];
   /** the MIDI file the song was made from */
   source?: string;
+  /** the record's own tempo, which nods the heads (a song from a recording runs at 240 BPM: beats of a quarter second) */
+  tempo?: number;
 }
 
 /** a song's lyric lines, each at its time (s) in a recording `duration` s long, and where they're from */
@@ -158,7 +166,7 @@ export async function renderBand(id: string, song: BandSong): Promise<BandShow> 
     await rm(join(dir, version), { recursive: true, force: true });
     throw e;
   });
-  const show: BandShow = { title: song.title, bpm: song.bpm, downbeat: T0, voices };
+  const show: BandShow = { title: song.title, bpm: song.tempo ?? song.bpm, downbeat: T0, voices };
   await writeFile(join(dir, "show.json"), JSON.stringify(show, null, 2) + "\n");
   for (const old of await readdir(dir)) if (/^r\d+$/.test(old) && old !== version) await rm(join(dir, old), { recursive: true, force: true });
   return show;
@@ -193,11 +201,25 @@ if (import.meta.main) {
       console.log(JSON.stringify(rated.sort((a, b) => b.score - a.score)));
       process.exit(0);
     }
-    if (!id || !/^[\w-]+$/.test(id)) throw new Error("usage: bun tools/band.ts render|import <id> [--title t] [--start s] [--length s]");
+    if (!id || !/^[\w-]+$/.test(id)) throw new Error("usage: bun tools/band.ts render|import|acappella|lyrics <id> [--title t] [--start s] [--length s]");
+    if (command === "lyrics") {
+      // timed lyrics for a song, by name, near --seconds long: kept in public/shows/<id>/timed-lyrics.json
+      const found = await findLyrics(option("--search") ?? id, Number(option("--seconds") ?? 0));
+      if (!found) throw new Error("no timed lyrics found on lrclib.net for " + JSON.stringify(option("--search") ?? id));
+      await writeFile(join(ROOT, "public/shows", id, "timed-lyrics.json"), JSON.stringify(found, null, 2) + "\n");
+      console.log(JSON.stringify({ source: found.source, lines: found.lines.length }));
+      process.exit(0);
+    }
     const dir = join(ROOT, "public/shows", id);
     if (command === "render") {
       const song = JSON.parse(await readFile(join(dir, "song.json"), "utf8")) as BandSong;
       console.log(JSON.stringify(await renderBand(id, song)));
+    } else if (command === "acappella") {
+      const stems = JSON.parse(await readFile(join(dir, "stems.json"), "utf8")) as Stems;
+      const lyrics = await readFile(join(dir, "timed-lyrics.json"), "utf8").then((t) => (JSON.parse(t) as TimedLyrics).source, () => "");
+      const { song, warnings } = recordingToSong(stems, { title: option("--title") ?? id, syllables: await syllableCounter() });
+      await writeFile(join(dir, "song.json"), JSON.stringify({ ...song, source: "your recording, every part measured from it" + (lyrics ? "; words from " + lyrics : "") }, null, 2) + "\n");
+      console.log(JSON.stringify({ id, warnings }));
     } else if (command === "import") {
       const bytes = new Uint8Array(await readFile(join(dir, "source.mid")));
       const lyricsFrom = await readFile(join(dir, "lyrics.mid")).then((b) => new Uint8Array(b), () => undefined);

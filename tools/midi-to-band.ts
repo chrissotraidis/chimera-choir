@@ -38,7 +38,7 @@ export interface MidiImport {
   syllables: (text: string) => number;
 }
 
-type Note = { start: number; end: number; midi: number };
+export type Note = { start: number; end: number; midi: number };
 
 /** a recording measured (tools/band-align.py): its words' times, its vocal's pitch, its timeline against the MIDI file's */
 export interface Alignment {
@@ -56,7 +56,7 @@ type Line = { name: string; family: string; notes: Note[]; low: boolean; vocal: 
  * Chrome keeps about 16 WebGL contexts alive, one a head, so a few stay spare
  */
 const MAX_PARTS = 13;
-const STEPS = 8; // grid steps per beat for the tunes (32nds: quick syllables stay apart)
+export const STEPS = 8; // grid steps per beat for the tunes (32nds: quick syllables stay apart)
 const BEAT_STEPS = 4; // per beat for the drums (the beatbox notation's sixteenths)
 const SIXTEENTH = STEPS / 4;
 const NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
@@ -488,7 +488,7 @@ function lyricsOf(entries: SungNote[]): string {
 }
 
 /** a word of a song's lyrics, the step it starts on, and whether it starts a lyric line */
-type TimedWord = { text: string; step: number; lineStart: boolean };
+export type TimedWord = { text: string; step: number; lineStart: boolean };
 
 /**
  * Words with the times they start, sung by a line: each on the note nearest its step (within a beat;
@@ -496,7 +496,7 @@ type TimedWord = { text: string; step: number; lineStart: boolean };
  * words hold the last vowel if they follow on, else sing `scat`. So voices that sing one text in
  * different rhythms start each word together. Null when the words can't be fitted.
  */
-function fitWordsAt(notes: Note[], words: TimedWord[], scat: string, syllables: (t: string) => number): string | null {
+export function fitWordsAt(notes: Note[], words: TimedWord[], scat: string, syllables: (t: string) => number): string | null {
   const sung: (string | null)[] = notes.map(() => "");
   const breaks = new Set<number>();
   let next = 0;
@@ -526,11 +526,16 @@ function fitWordsAt(notes: Note[], words: TimedWord[], scat: string, syllables: 
  * word, else evenly; the last syllable held while the voice goes on near its pitch, up to the next
  * word. Within a syllable, each run of 100 ms or more on another semitone (of the pitch smoothed
  * over five frames) is a note of its own, the vowel held onto it, as a melisma: the bends are sung.
- * A syllable more than 7 semitones from the median of the eight before it is taken as the pitch
- * tracker's octave error and moved toward them. `stepAt` turns recording seconds into this file's
+ * A syllable an octave (or two) from the median of the eight before it, give or take 2 semitones, is
+ * taken as the pitch tracker's octave error and moved back by those octaves. A leap of a fifth or a
+ * sixth into a chorus is the tune and stays. `stepAt` turns recording seconds into this file's
  * steps. The notes (one at a time) and lyrics, a new lyric line where the words reach a new line.
  */
-function leadFromRecording(a: Alignment, stepAt: (t: number) => number, syllables: (t: string) => number): { notes: Note[]; lyrics: string } {
+export function leadFromRecording(
+  a: Pick<Alignment, "words" | "f0">,
+  stepAt: (t: number) => number,
+  syllables: (t: string) => number,
+): { notes: Note[]; lyrics: string; words: TimedWord[] } {
   const { hop, midi } = a.f0;
   const frame = (t: number) => Math.max(0, Math.min(midi.length - 1, Math.round(t / hop)));
   const at = (t: number) => midi[frame(t)];
@@ -549,13 +554,13 @@ function leadFromRecording(a: Alignment, stepAt: (t: number) => number, syllable
   const entries: SungNote[] = [];
   const recent: number[] = [];
   let lastLine = -1;
-  /** a pitch moved by octaves toward the median of the recent ones */
+  /** a pitch an octave or more from the recent ones (within 2 semitones of whole octaves) moved back */
   const inOctave = (p: number) => {
     if (recent.length < 3) return p;
     const m = [...recent].sort((x, y) => x - y)[recent.length >> 1];
-    while (p - m > 7) p -= 12;
-    while (m - p > 7) p += 12;
-    return p;
+    const octaves = Math.round((p - m) / 12);
+    const octaveError = Math.abs(p - m) > 9 && Math.abs(p - m - 12 * octaves) <= 2;
+    return octaveError ? p - 12 * octaves : p;
   };
   words.forEach((w, i) => {
     const n = syllables(w.text);
@@ -618,11 +623,12 @@ function leadFromRecording(a: Alignment, stepAt: (t: number) => number, syllable
   const kept = out.filter((e) => e.note.start >= 0);
   while (kept.length && kept[0].token === "-") kept.shift();
   if (kept.length && kept[0].token === null) kept[0].token = "ah";
-  return { notes: kept.map((e) => e.note), lyrics: lyricsOf(kept) };
+  const timedWords = kept.filter((e) => e.token && e.token !== "-").map((e) => ({ text: e.token!, step: e.note.start, lineStart: e.lineStart }));
+  return { notes: kept.map((e) => e.note), lyrics: lyricsOf(kept), words: timedWords };
 }
 
 /** a line as the song file writes it: "G3:1 r:.5 | …", bar lines and a new line every four bars */
-function notesText(notes: Note[], barSteps: number): string {
+export function notesText(notes: Note[], barSteps: number): string {
   const out: string[] = [];
   const beats = (steps: number) => String(steps / STEPS).replace(/^0\./, ".");
   let at = 0, marked = 0;

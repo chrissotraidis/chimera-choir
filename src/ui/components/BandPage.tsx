@@ -132,9 +132,20 @@ function boxTurns(voices: { active: [number, number][] }[], boxes: number): Turn
   return turns;
 }
 
-/** a box's turn at time t: the one it's in, else the last before it (resting), else the first to come */
-function turnAt(turns: Turn[], t: number): Turn | undefined {
-  return turns.find((x) => x.start <= t && t <= x.end) ?? turns.filter((x) => x.start <= t).pop() ?? turns[0];
+/**
+ * Which turn each box shows at time t: the one it's in; between turns, the last voice it showed
+ * (resting) unless that voice is in another box now, else the next to come (it waits there), unless
+ * that one is shown elsewhere too; then nothing. A head is never in two boxes at once.
+ */
+function turnsAt(boxes: Turn[][], t: number): (Turn | undefined)[] {
+  const now = boxes.map((turns) => turns.find((x) => x.start <= t && t <= x.end));
+  const shown = new Set(now.flatMap((x) => (x ? [x.voice] : [])));
+  return boxes.map((turns, b) => {
+    if (now[b]) return now[b];
+    const pick = [turns.filter((x) => x.end < t).pop(), turns.find((x) => x.start > t)].find((x) => x && !shown.has(x.voice));
+    if (pick) shown.add(pick.voice);
+    return pick;
+  });
 }
 
 /** the grid giving n heads the biggest boxes in a w × h area (a head is taller than wide: boxes a little taller than wide) */
@@ -174,7 +185,8 @@ function captionsOf(m: Melody, sung: SungWords): Caption[] {
       note += token === "-" ? 1 : Math.max(1, lyricsToSyllables(token).length);
       end = sung.times[Math.min(note, sung.times.length) - 1][1];
     }
-    if (words.length) out.push({ start: words[0].start - 0.25, end: end + 0.6, words });
+    // a line of only sung vowels ("oh", "ah": notes the words don't reach) isn't captioned
+    if (words.some((w) => !/^(oh|ah|ooh|la|da)$/i.test(w.text))) out.push({ start: words[0].start - 0.25, end: end + 0.6, words });
   }
   return out;
 }
@@ -250,8 +262,9 @@ function drawFrame(frame: HTMLCanvasElement, canvases: HTMLCanvasElement[], turn
   titleOpts.size *= Math.min(1, (W * 0.92) / labelWidth(ctx, title.toUpperCase(), titleOpts));
   label(ctx, title.toUpperCase(), W / 2, L.top * 0.62, { ...titleOpts, color: V.blue, align: "center" });
   const cw = W / L.cols, ch = L.gridH / L.rows, pad = W * 0.008;
+  const showing = turnsAt(turns, t);
   turns.forEach((boxTurns, box) => {
-    const turn = turnAt(boxTurns, t);
+    const turn = showing[box];
     if (!turn) return;
     const i = turn.voice;
     const c = canvases[i];
@@ -678,11 +691,15 @@ function BandSongPage(props: { id: string }) {
   const dirty = !!song && renderKey(song) !== rendered;
   const showFile: ShowFile | null = loaded && { title: loaded.show.title, audio: "", bpm: loaded.show.bpm, downbeat: loaded.show.downbeat, voices: [] };
   const heads = loaded?.voices.length ?? parts.length;
-  // recording, every head gets the shape of the clip's boxes (in as many rows as the heads need), so
-  // each canvas is cut as little as it can be
-  const recordRows = recording ? Math.ceil(heads / recording.cols) : 1;
+  // recording, every head is drawn at the size of a clip's box (at the heads' pixel ratio), however
+  // many there are and whether or not they fit the window: squeezed to fit, they'd come out blurred
+  const ratio = Math.min(1.5, window.devicePixelRatio || 1);
   const headsStyle = recording
-    ? { gridTemplateColumns: "repeat(" + recording.cols + ", minmax(0, 1fr))", aspectRatio: recording.width + " / " + (recording.gridH / recording.rows) * recordRows, height: "100%", width: "auto", justifySelf: "center" }
+    ? {
+        gridTemplateColumns: "repeat(" + recording.cols + ", " + Math.round(recording.width / recording.cols / ratio) + "px)",
+        gridAutoRows: Math.round(recording.gridH / recording.rows / ratio) + "px",
+        width: "max-content",
+      }
     : { gridTemplateColumns: "repeat(" + pageColumns(heads) + ", minmax(0, 1fr))" };
   return (
     <div className={"band" + (recording ? " recording" : "")}>

@@ -8,7 +8,8 @@
  *   POST /band/import?title=…&start=…&length=…&harmonies=…[&url=…]
  *                                     body: a MIDI file (or fetched from url); answers { id, warnings }
  *   POST /band/make?q=…&start=…&length=…&harmonies=…
- *                                     finds the song's MIDI files on bitmidi.com, imports the best
+ *                                     finds the song's MIDI files on bitmidi.com and midis101.com,
+ *                                     imports the best
  *   POST /band/video?id=…&name=…&fps=…&frames=…&gains=…
  *                                     body: a clip made frame by frame (H.264, no sound): the parts'
  *                                     tracks are mixed under it at `gains`; answers { url } of it made
@@ -62,6 +63,24 @@ async function songs(): Promise<{ id: string; title: string }[]> {
     if (await exists(file)) list.push({ id, title: (JSON.parse(await readFile(file, "utf8")) as { title?: string }).title ?? id });
   }
   return list;
+}
+
+const BROWSER = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36";
+
+/**
+ * MIDI files on midis101.com (newer songs than bitmidi.com has): each found page's file, named from
+ * its address ("94713-taylor-swift-shake-it-off" → "taylor swift shake it off"). Its downloads want
+ * the song's page as the referrer, so `referer` comes with each.
+ */
+async function searchMidis101(q: string): Promise<{ name: string; url: string; referer: string }[]> {
+  const r = await fetch("https://www.midis101.com/search/" + encodeURIComponent(q).replace(/%20/g, "+"), { headers: { "User-Agent": BROWSER } }).catch(() => null);
+  if (!r?.ok) return [];
+  const pages = [...new Set([...(await r.text()).matchAll(/href="\/free-midi\/(\d+-[\w-]+)"/g)].map((m) => m[1]))];
+  return pages.map((page) => ({
+    name: page.replace(/^\d+-/, "").replace(/-/g, " ") + ".mid",
+    url: "https://www.midis101.com/download/" + page,
+    referer: "https://www.midis101.com/free-midi/" + page,
+  }));
 }
 
 async function search(q: string): Promise<{ name: string; url: string }[]> {
@@ -123,16 +142,18 @@ async function importSong(req: IncomingMessage, q: URLSearchParams): Promise<unk
 async function makeSong(q: URLSearchParams): Promise<unknown> {
   const name = (q.get("q") ?? "").trim();
   if (!name) throw new Error("name a song");
-  // the files named for the song (others the search turns up are other songs), else whatever it found
-  const all = await search(name);
-  const named = all.filter((m) => namesSong(m.name, name));
-  const found = (named.length ? named : all).slice(0, 10);
-  if (!found.length) throw new Error("no MIDI files found on bitmidi.com for " + JSON.stringify(name));
+  // the files named for the song on both sites (the others the searches turn up are other songs)
+  const [bitmidi, midis101] = await Promise.all([search(name).catch(() => []), searchMidis101(name)]);
+  const found: { name: string; url: string; referer?: string; site: string }[] = [
+    ...bitmidi.filter((m) => namesSong(m.name, name)).slice(0, 10).map((m) => ({ ...m, site: "bitmidi.com" })),
+    ...midis101.filter((m) => namesSong(m.name, name)).slice(0, 6).map((m) => ({ ...m, site: "midis101.com" })),
+  ];
+  if (!found.length) throw new Error("no MIDI file named for " + JSON.stringify(name) + " on bitmidi.com or midis101.com: try another spelling, or open a MIDI file yourself");
   const dir = await mkdtemp(join(tmpdir(), "band-"));
   try {
     await Promise.all(
       found.map(async (m, i) => {
-        const r = await fetch(m.url).catch(() => null);
+        const r = await fetch(m.url, { headers: { "User-Agent": BROWSER, ...(m.referer ? { Referer: m.referer } : {}) } }).catch(() => null);
         if (r?.ok) await writeFile(join(dir, i + ".mid"), Buffer.from(await r.arrayBuffer()));
       }),
     );
@@ -141,7 +162,8 @@ async function makeSong(q: URLSearchParams): Promise<unknown> {
     const arrangement = rated.reduce((a, b) => (b.arrangement > a.arrangement ? b : a));
     const words = arrangement.lyrics ? undefined : rated.find((r) => r.lyrics);
     const describe = (r: { file: string; summary: string }) => found[Number(r.file.split(".")[0])].name + " (" + r.summary + ")";
-    const source = describe(arrangement) + " from bitmidi.com" + (words ? ", with the lyrics of " + describe(words) : "");
+    const site = (r: { file: string }) => found[Number(r.file.split(".")[0])].site;
+    const source = describe(arrangement) + " from " + site(arrangement) + (words ? ", with the lyrics of " + describe(words) : "");
     return await importBytes(await readFile(join(dir, arrangement.file)), name, q, source, words ? await readFile(join(dir, words.file)) : undefined);
   } finally {
     await rm(dir, { recursive: true, force: true });

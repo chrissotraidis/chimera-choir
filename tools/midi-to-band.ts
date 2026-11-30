@@ -40,8 +40,11 @@ type Note = { start: number; end: number; midi: number };
 type Piece = { step: number; text: string; endsWord: boolean; lineStart: boolean };
 type Line = { name: string; family: string; notes: Note[]; low: boolean; vocal: boolean; lyrics?: string; harmony?: boolean; doubled?: boolean; together?: boolean; track: number };
 
-/** heads a song gets at most (a clip shows nine at a time; the rest take turns in their boxes) */
-const MAX_PARTS = 16;
+/**
+ * heads a song gets at most: a clip shows nine at a time (the rest take turns in their boxes), and
+ * Chrome keeps about 16 WebGL contexts alive, one a head, so a few stay spare
+ */
+const MAX_PARTS = 13;
 const STEPS = 8; // grid steps per beat for the tunes (32nds: quick syllables stay apart)
 const BEAT_STEPS = 4; // per beat for the drums (the beatbox notation's sixteenths)
 const SIXTEENTH = STEPS / 4;
@@ -396,61 +399,81 @@ function fitTimedLyrics(
 }
 
 /**
- * Lyric lines timed on a recording, sung on the notes of an instrument that plays the tune (and its
- * fills between the lines). Each line takes the notes in its own window (from half a beat before its
- * time, `at(line)`, to half a beat before the next line's), so a line the instrument doesn't play
- * can't push the ones after it out of place: a syllable a note, the window's longest notes split when
- * it has too few (up to twice), and the notes that follow on straight after the last syllable held
- * (for a beat at most: past that, it's the instrument's fill).
- * What's left of the window is the instrument's own playing (its fill), and so are the notes before
- * the first line. Lines with no notes for them (backing calls the instrument doesn't play) come back.
+ * Lyric lines timed on a recording, sung on notes taken line by line from the parts that play the
+ * tune: a MIDI arrangement often has the melody on one part in the chorus and another in the verse.
+ * Each line looks only at the notes in its own window (from half a beat before its time, `at(line)`,
+ * to half a beat before the next line's), so a line no part plays can't push the ones after it out of
+ * place. In each source's window the longest notes split when it has too few (up to twice as many);
+ * the line takes the source that fits best: enough notes, the fewest spare, starting nearest its
+ * time, the first source (the singer) and voices before instruments. A syllable a note from there;
+ * the notes running straight on from the last syllable held (a beat at most). What each source has
+ * left is its own playing (`rest`); the singer's notes in a window another source took are dropped
+ * (they'd overlap). Lines no source can sing come back as `unsung`.
  */
-function fitTimedTune(notes: Note[], lines: { time: number; text: string }[], at: (line: { time: number }) => number, syllables: (t: string) => number) {
-  const sung: Note[] = [];
-  const rest: Note[] = [];
-  const tokens: string[] = [];
+function fitTimedTune(sources: { notes: Note[]; voice: boolean }[], lines: { time: number; text: string }[], at: (line: { time: number }) => number, syllables: (t: string) => number) {
+  /** each sung note: its word (on a word's first syllable), null (its other syllables) or "-" (held) */
+  const entries: SungNote[] = [];
   const unsung: { time: number; text: string; step: number }[] = [];
-  const used = new Set<Note>();
+  const used = sources.map(() => new Set<Note>());
+  const spare: Note[] = [];
   const timed = lines.map((line) => ({ ...line, step: at(line), words: line.text.replace(/[^A-Za-z' ]/g, " ").replace(/\s+/g, " ").trim() })).filter((l) => l.words && syllables(l.words) > 0);
   timed.forEach((line, i) => {
     const end = i + 1 < timed.length ? timed[i + 1].step : Infinity;
-    const win = notes.filter((n) => n.start >= line.step - STEPS / 2 && n.start < end - STEPS / 2).map((n) => ({ ...n }));
-    const words = line.words.split(" ").map((w) => ({ w, n: Math.max(1, syllables(w)) }));
+    // a word with no syllable for the voice to sing (a hum written without a vowel) takes no note
+    const words = line.words
+      .split(" ")
+      .map((w) => ({ w, n: syllables(w) }))
+      .filter((w) => w.n > 0);
+    if (!words.length) return;
     const need = words.reduce((sum, w) => sum + w.n, 0);
-    // too few notes: the longest (an eighth or more) split in two, up to twice as many as there were
-    const most = 2 * win.length;
-    while (win.length > 0 && win.length < need && win.length < most) {
-      const longest = win.reduce((a, b) => (b.end - b.start > a.end - a.start ? b : a));
-      if (longest.end - longest.start < 2 * SIXTEENTH) break;
-      const mid = longest.start + Math.round((longest.end - longest.start) / 2);
-      win.splice(win.indexOf(longest) + 1, 0, { start: mid, end: longest.end, midi: longest.midi });
-      longest.end = mid;
-    }
-    if (win.length < need) {
+    const inWindow = (n: Note) => n.start >= line.step - STEPS / 2 && n.start < end - STEPS / 2;
+    const options = sources.map((source, s) => {
+      const win = source.notes.filter(inWindow).map((n) => ({ ...n }));
+      // too few notes: the longest (an eighth or more) split in two, up to twice as many as there were
+      const most = 2 * win.length;
+      while (win.length > 0 && win.length < need && win.length < most) {
+        const longest = win.reduce((x, y) => (y.end - y.start > x.end - x.start ? y : x));
+        if (longest.end - longest.start < 2 * SIXTEENTH) break;
+        const mid = longest.start + Math.round((longest.end - longest.start) / 2);
+        win.splice(win.indexOf(longest) + 1, 0, { start: mid, end: longest.end, midi: longest.midi });
+        longest.end = mid;
+      }
+      const cost = win.length < need ? Infinity : (win.length - need) / 4 + Math.abs(win[0].start - line.step) / STEPS + (s === 0 ? 0 : 1) + (source.voice ? 0 : 2);
+      return { s, win, cost };
+    });
+    const best = options.reduce((x, y) => (y.cost < x.cost ? y : x));
+    if (best.cost === Infinity) {
       unsung.push(line);
       return;
     }
-    for (const n of notes) if (n.start >= line.step - STEPS / 2 && n.start < end - STEPS / 2) used.add(n);
-    // the words a syllable a note, then the notes running straight on from the last one, held
+    for (const n of sources[best.s].notes) if (inWindow(n)) used[best.s].add(n);
+    // the singer's own notes under another source's line would overlap it: dropped
+    if (best.s !== 0) for (const n of sources[0].notes) if (inWindow(n)) used[0].add(n);
+    const win = best.win;
     let k = 0;
-    tokens.push("\n");
     for (const { w, n } of words) {
-      tokens.push(w);
-      sung.push(...win.slice(k, k + n));
+      win.slice(k, k + n).forEach((note, j) => entries.push({ note, token: j === 0 ? w : null, lineStart: k === 0 && j === 0 }));
       k += n;
     }
-    const lastWord = sung[sung.length - 1].end;
-    while (k < win.length && win[k].start - sung[sung.length - 1].end <= 1 && win[k].end - lastWord <= STEPS) {
-      tokens.push("-");
-      sung.push(win[k++]);
-    }
-    // the rest of the window is the instrument's: kept as notes it plays
-    for (const n of win.slice(k)) rest.push(n);
+    const lastWord = win[k - 1].end;
+    while (k < win.length && win[k].start - win[k - 1].end <= 1 && win[k].end - lastWord <= STEPS) entries.push({ note: win[k++], token: "-", lineStart: false });
+    // the singer's spare notes in its own window are its own (a voice's "oh", an instrument's fill)
+    if (best.s === 0) for (const n of win.slice(k)) spare.push(n);
   });
-  for (const n of notes) if (!used.has(n)) rest.push(n);
-  rest.sort((a, b) => a.start - b.start);
-  const lyrics = tokens.join(" ").replace(/ ?\n ?/g, "\n").replace(/^\n/, "");
-  return { sung, lyrics, rest, unsung };
+  const rest = sources.map((source, s) => (s === 0 ? [...spare, ...source.notes.filter((n) => !used[0].has(n))] : source.notes.filter((n) => !used[s].has(n))).sort((x, y) => x.start - y.start));
+  return { entries, rest, unsung };
+}
+
+/** a note of a sung line: the word it starts (or null for a word's later syllables, "-" for a held vowel) */
+type SungNote = { note: Note; token: string | null; lineStart: boolean };
+
+/** a sung line's lyrics, in note order: its tokens, a new lyric line where one starts */
+function lyricsOf(entries: SungNote[]): string {
+  return entries
+    .map((e, i) => (e.lineStart && i > 0 ? "\n" : "") + (e.token ?? ""))
+    .filter(Boolean)
+    .join(" ")
+    .replace(/ ?\n ?/g, "\n");
 }
 
 /** a word of a song's lyrics, the step it starts on, and whether it starts a lyric line */
@@ -543,6 +566,8 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
   const warnings: string[] = [];
   if (new Set(midi.header.tempos.map((t) => Math.round(t.bpm))).size > 1) warnings.push("The file changes tempo; all of it is sung at " + bpm + " BPM.");
 
+  // a sequencer's placeholder name ("Track 11") says nothing: the instrument names the part instead
+  for (const t of midi.tracks) if (/^\s*track\s*\d+\s*$/i.test(t.name)) t.name = "";
   // a track with notes and no name takes the name of the empty track before it (some files name a part
   // on a track of its own)
   midi.tracks.forEach((t, i) => {
@@ -696,51 +721,89 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
     const singer = best?.l;
     const at = (line: { time: number }) => stepAt(line.time, best.warp);
     if (singer) {
-      if (!isVoiceLine(singer)) {
-        // an instrument plays the tune: the words take their notes, its fills stay its own, and lines it
-        // doesn't play go to a backing voice, an eighth note a syllable at their time, on the chord tone
-        // nearest the tune's middle
-        const fit = fitTimedTune(singer.notes, o.timedLyrics.lines, at, o.syllables);
-        if (fit.sung.length) {
-          if (fit.rest.length >= 8) lines.push({ name: singer.name, family: singer.family, notes: fit.rest, low: false, vocal: false, track: singer.track });
-          singer.notes = fit.sung;
-          singer.lyrics = fit.lyrics;
-          singer.vocal = true;
-          singer.name = "Lead vocal";
-          const middle = [...fit.sung].sort((a, b) => a.midi - b.midi)[fit.sung.length >> 1].midi;
-          const backing: Note[] = [];
-          const said: string[] = [];
-          for (const line of fit.unsung) {
-            const words = line.text.replace(/[^A-Za-z' ]/g, " ").replace(/\s+/g, " ").trim();
-            let step = Math.max(Math.round(line.step / (STEPS / 2)) * (STEPS / 2), backing.length ? backing[backing.length - 1].end : 0);
-            const chord = [...masks].filter(([t]) => t !== singer.track).reduce((m, [, mask]) => m | (mask[Math.max(0, step)] ?? 0), 0) & scale;
-            const near = [...Array(13).keys()].map((d) => middle + (d % 2 ? -1 : 1) * Math.ceil(d / 2)).find((p) => chord & (1 << ((p % 12) + 12) % 12)) ?? middle;
-            for (let k = 0; k < o.syllables(words); k++, step += STEPS / 2) backing.push({ start: step, end: step + STEPS / 2, midi: near });
-            said.push(words);
-          }
-          if (backing.length) lines.push({ name: "Backing vocal", family: "ensemble", notes: backing, low: false, vocal: true, lyrics: said.join("\n"), track: singer.track });
-          if (fit.unsung.length) warnings.push(fit.unsung.length + " lyric line(s) aren't in the tune's part, so a backing voice sings them at their time, an eighth note a syllable.");
-        } else warnings.push("The lyrics found online couldn't be fitted to the melody, so the voices sing without words.");
-      }
+      // lines the tune has no notes for (backing calls) go to a backing voice, an eighth note a syllable
+      // at their time, on the chord tone nearest the tune's middle
+      const singUnsung = (unsung: { text: string; step: number }[], sung: Note[]) => {
+        if (!unsung.length) return;
+        const middle = [...sung].sort((x, y) => x.midi - y.midi)[sung.length >> 1].midi;
+        const backing: Note[] = [];
+        const said: string[] = [];
+        for (const line of unsung) {
+          const words = line.text.replace(/[^A-Za-z' ]/g, " ").replace(/\s+/g, " ").trim();
+          let step = Math.max(Math.round(line.step / (STEPS / 2)) * (STEPS / 2), backing.length ? backing[backing.length - 1].end : 0);
+          const chord = [...masks].filter(([t]) => t !== singer.track).reduce((m, [, mask]) => m | (mask[Math.max(0, step)] ?? 0), 0) & scale;
+          const near = [...Array(13).keys()].map((d) => middle + (d % 2 ? -1 : 1) * Math.ceil(d / 2)).find((p) => chord & (1 << ((p % 12) + 12) % 12)) ?? middle;
+          for (let k = 0; k < o.syllables(words); k++, step += STEPS / 2) backing.push({ start: step, end: step + STEPS / 2, midi: near });
+          said.push(words);
+        }
+        lines.push({ name: "Backing vocal", family: "ensemble", notes: backing, low: false, vocal: true, lyrics: said.join("\n"), track: singer.track });
+        warnings.push(unsung.length + " lyric line(s) aren't in the tune's part, so a backing voice sings them at their time, an eighth note a syllable.");
+      };
+      const failed = "The lyrics found online couldn't be fitted to the melody, so the voices sing without words.";
       const starts = singer.notes.map((n) => n.start);
       const onSinger = (l: Line) => l.notes.filter((n) => starts.some((s) => Math.abs(s - n.start) <= SIXTEENTH)).length;
-      const together = lines.filter((l) => l === singer || (isVoiceLine(l) && !l.low && onSinger(l) >= 0.7 * l.notes.length));
-      // the words' times come from the voice whose rhythm is nearest a syllable a note (the fewest
-      // notes of those that sing the most lines); every voice with it starts each word then
-      const voiceSinger = isVoiceLine(singer);
-      const fits = (voiceSinger ? together : []).map((l) => ({ l, fit: fitTimedLyrics(l.notes, o.timedLyrics!.lines, at, "ah", o.syllables) }));
+      const together = isVoiceLine(singer) ? lines.filter((l) => l === singer || (isVoiceLine(l) && !l.low && onSinger(l) >= 0.7 * l.notes.length)) : [singer];
+      // the voices with the singer start each word when it does
+      const singAlong = (words: TimedWord[]) => {
+        for (const l of together) {
+          if (l === singer) continue;
+          const lyrics = fitWordsAt(l.notes, words, "oh", o.syllables);
+          if (!lyrics) continue;
+          l.lyrics = lyrics;
+          l.vocal = true;
+        }
+        for (const l of together) l.together = l.lyrics !== undefined && together.filter((x) => x.lyrics).length > 1;
+      };
+      // a voice track whose rhythm is a syllable a note: the words' times from the voice nearest that
+      // (the fewest notes of those that place the most lines), every voice with it starting each word then
+      const fits = isVoiceLine(singer) ? together.map((l) => ({ l, fit: fitTimedLyrics(l.notes, o.timedLyrics!.lines, at, "ah", o.syllables) })) : [];
       const placed = (f: (typeof fits)[number]) => f.fit?.words.filter((w) => w.lineStart).length ?? 0;
       const guide = fits.filter((f) => f.fit).sort((a, b) => placed(b) - placed(a) || a.l.notes.length - b.l.notes.length)[0]?.fit;
-      for (const l of guide ? together : []) {
-        const lyrics = fitWordsAt(l.notes, guide!.words, "ah", o.syllables);
-        if (!lyrics) continue;
-        l.lyrics = lyrics;
-        // voices singing the words together share one level; a lone singer is the lead
-        l.together = together.length > 1;
-        l.vocal = true;
+      if (guide) {
+        singer.lyrics = fitWordsAt(singer.notes, guide.words, "ah", o.syllables) ?? undefined;
+        singAlong(guide.words);
+      } else {
+        // otherwise each line on the notes in its own window (an instrument playing the tune, or a sung
+        // part simpler than the words): its extra notes are an instrument's fills, or for a voice, sung "oh"
+        // the singer first, then the other parts that could carry the tune: in its register (the middle
+        // within an octave of the singer's: a riff two octaves down isn't the tune), voices first
+        const middleOf = (l: Line) => [...l.notes].sort((x, y) => x.midi - y.midi)[l.notes.length >> 1].midi;
+        const others = lines
+          .filter((l) => l !== singer && !l.low && !together.includes(l) && Math.abs(middleOf(l) - middleOf(singer)) <= 12)
+          .sort((x, y) => Number(isVoiceLine(y)) - Number(isVoiceLine(x)));
+        const sources = [singer, ...others];
+        const fit = fitTimedTune(sources.map((l) => ({ notes: l.notes, voice: isVoiceLine(l) })), o.timedLyrics.lines, at, o.syllables);
+        if (fit.entries.length) {
+          // the other parts keep what the words didn't take (a part left with too little goes)
+          others.forEach((l, i) => {
+            if (fit.rest[i + 1].length === l.notes.length) return;
+            l.notes = fit.rest[i + 1];
+            if (l.notes.length < 8) lines.splice(lines.indexOf(l), 1);
+          });
+          let entries = fit.entries;
+          const spare = fit.rest[0];
+          if (isVoiceLine(singer)) {
+            // a voice's notes past the words, each run of them a line of its own (no caption shows it)
+            const extra = spare.map((note) => ({ note, token: "oh", lineStart: false }));
+            entries = [...fit.entries, ...extra].sort((x, y) => x.note.start - y.note.start);
+            entries.forEach((e, i) => e.token === "oh" && entries[i - 1]?.token !== "oh" && (e.lineStart = true));
+          } else if (spare.length >= 8) lines.push({ name: singer.name, family: singer.family, notes: spare, low: false, vocal: false, track: singer.track });
+          // notes from different parts can overlap where one line hands over to the next: a voice sings
+          // one at a time, so each ends where the next begins (else every later note would come late)
+          entries.sort((x, y) => x.note.start - y.note.start);
+          entries.forEach((e, i) => {
+            const next = entries[i + 1];
+            if (next) e.note = { ...e.note, end: Math.max(e.note.start + 1, Math.min(e.note.end, next.note.start)) };
+          });
+          singer.notes = entries.map((e) => e.note);
+          singer.lyrics = lyricsOf(entries);
+          singer.vocal = true;
+          singAlong(fit.entries.filter((e) => e.token && e.token !== "-").map((e) => ({ text: e.token!, step: e.note.start, lineStart: e.lineStart })));
+          singUnsung(fit.unsung, fit.entries.map((e) => e.note));
+        }
       }
-      if (voiceSinger && singer.lyrics) singer.name = "Lead vocal";
-      else if (voiceSinger) warnings.push("The lyrics found online couldn't be fitted to the melody, so the voices sing without words.");
+      if (singer.lyrics) singer.name = "Lead vocal";
+      else warnings.push(failed);
     }
   }
 

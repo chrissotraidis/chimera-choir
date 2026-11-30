@@ -2826,6 +2826,10 @@ input[type="range"]::-moz-range-thumb {
   display: none;
 }
 
+.band.recording {
+  overflow: hidden;
+}
+
 .band-edit {
   display: flex;
   flex-direction: column;

@@ -708,6 +708,8 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
   const lines: Line[] = [];
   const seen = new Set<string>();
   const drums: string[] = [];
+  // every drum track's hits, one beat for them all (a kit split across tracks: kick, snare, castanets)
+  const drumNotes: { ticks: number; midi: number }[] = [];
   // the pitch classes sounding at each step, per track (for harmonies), and the song's scale
   const masks = new Map<number, Uint16Array>();
   const weight = Array(12).fill(0);
@@ -724,13 +726,14 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
   const scale = [...weight.keys()].sort((a, b) => weight[b] - weight[a]).slice(0, 7).reduce((m, pc) => m | (1 << pc), 0);
   tracks.forEach((t, track) => {
     if (t.instrument.percussion) {
-      const beat = beatText(t.notes, ppq, from / STEPS, to / STEPS, barBeats);
-      if (/[^.\s|]/.test(beat)) drums.push(beat);
+      drumNotes.push(...t.notes);
       return;
     }
     const family = t.instrument.family;
     const low = family === "bass";
-    const name = (t.name.trim() || t.instrument.name).replace(/^./, (c) => c.toUpperCase());
+    // a notation program's default track name ("Staff-3", "Track 2") says nothing: the instrument's does
+    const generic = /^(staff|track|untitled|instrument|part)?[\s_-]*\d*$/i.test(t.name.trim());
+    const name = (generic ? t.instrument.name : t.name.trim()).replace(/^./, (c) => c.toUpperCase());
     const vocal = isVoice(t) || family === "synth lead";
     // a voice track that sings chords a quarter of the time is two voices: its top and bottom notes
     const starts = new Map<number, number>();
@@ -745,6 +748,8 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
       lines.push({ name: name + v.suffix, family, notes, low, vocal, track });
     }
   });
+  const beat = beatText(drumNotes, ppq, from / STEPS, to / STEPS, barBeats);
+  if (/[^.\s|]/.test(beat)) drums.push(beat);
 
   // the lyrics go to the line most of them fall on: the file's own, else borrowed from another file of the song
   let pieces = lyricPieces(bytes, ppq).map((p) => ({ ...p, step: p.step - from })).filter((p) => p.step >= 0 && p.step < to - from);
@@ -993,11 +998,12 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
     const bodies: Body[] = l.recorded ? (median(l) >= 60 ? ["female", "male"] : ["male", "female"]) : harmony ? harmony.bodies : l.low ? ["male"] : l.lyrics ? sung : high++ % 2 ? ["child", "female", "male"] : ["female", "child", "male"];
     // a harmony stays where it was set against the melody (the lead's octave, whichever voice sings
     // it); a bass stays down, its lowest notes alone coming up an octave; a sung line pitched above
-    // C5 in the middle is a melody written an octave up to be heard (as karaoke files do): it's tried
-    // an octave down first
+    // C5 in the middle is a melody written up to be heard (an octave in karaoke files, two on a
+    // piccolo): it's tried first as many octaves down as bring its middle to C5 or below
     const highTune = l.lyrics && !harmony && median(l) > 72;
+    const down = highTune ? -12 * Math.ceil((median(l) - 72) / 12) : 0;
     // a recorded lead keeps the pitch it's sung at: the voice is the one whose range is nearest it
-    const { body, shift } = voiceFor(l.notes, !l.lyrics && isVoiceLine(l) ? sung : bodies, l.recorded || harmony ? [l.recorded ? 0 : leadShift] : l.low ? [0] : group !== undefined ? [group] : highTune ? [-12, 0, 12, -24] : undefined);
+    const { body, shift } = voiceFor(l.notes, !l.lyrics && isVoiceLine(l) ? sung : bodies, l.recorded || harmony ? [l.recorded ? 0 : leadShift] : l.low ? [0] : group !== undefined ? [group] : highTune ? [down, down + 12, down - 12] : undefined);
     if (l === melody) leadShift = shift;
     if (shift && !harmony) warnings.push(l.name + " is sung " + Math.abs(shift / 12) + " octave" + (Math.abs(shift) > 12 ? "s " : " ") + (shift > 0 ? "up" : "down") + ", where a " + body + " voice reaches it.");
     const [lo, hi] = RANGE[body];

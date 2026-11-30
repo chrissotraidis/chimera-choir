@@ -27,6 +27,8 @@ import { presetOf, PRESETS } from "./body.ts";
 const AnatomyView3D = lazy(() => import("./components/AnatomyView3D.tsx").then((m) => ({ default: m.AnatomyView3D })));
 // the duet page (`?show=<id>`): two 3D heads replaying a pre-rendered song
 const DuetPage = lazy(() => import("./components/DuetPage.tsx").then((m) => ({ default: m.DuetPage })));
+// the band page (`?band=<id>`): a song's parts on a grid of heads, mixed and edited live
+const BandPage = lazy(() => import("./components/BandPage.tsx").then((m) => ({ default: m.BandPage })));
 
 /** the show to play, from `?show=<id>` (a plain folder name under public/shows) */
 function showId(): string | null {
@@ -205,6 +207,13 @@ function PlayRight() {
 }
 
 export function App() {
+  const band = new URLSearchParams(window.location.search).get("band");
+  if (band !== null)
+    return (
+      <Suspense fallback={null}>
+        <BandPage id={/^[\w-]+$/.test(band) ? band : ""} />
+      </Suspense>
+    );
   const show = showId();
   if (show)
     return (

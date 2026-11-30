@@ -43,6 +43,9 @@ for tests and the `chimera` CLI.
 - **Beatbox**: pads and a step sequencer, every drum an articulatory gesture.
 - **Bestiary**: songbird (two-voice syrinx), seal, alligator and elephant.
 - **Duet** (`?show=<id>`): two 3D heads replay a pre-rendered song.
+- **Band** (`?band`): type a song's name and a grid of heads sings its parts, from a MIDI file
+  found online, then records it as a 60 fps video for Reels or TikTok
+  ([docs/band.md](docs/band.md)).
 
 Male, female and child bodies blend continuously. Everything on screen animates from live
 engine state: pressure in the airway, airflow, the vocal folds, spectra and formants.

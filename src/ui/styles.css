@@ -2778,6 +2778,312 @@ input[type="range"]::-moz-range-thumb {
   color: var(--amber);
 }
 
+/* ---------- the band page (?band=<id>): a grid of heads beside the parts' editor */
+.band {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  height: 100vh;
+  height: 100dvh;
+  padding: 6px 16px max(10px, env(safe-area-inset-bottom));
+}
+
+.band-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  gap: 10px;
+  min-height: 0;
+}
+
+.band-heads {
+  display: grid;
+  grid-auto-rows: minmax(0, 1fr);
+  gap: 8px;
+  min-height: 0;
+}
+
+.band-cell {
+  display: grid;
+  min-height: 0;
+  transition: opacity 0.2s;
+}
+
+.band-cell.silent,
+.band-part.silent {
+  opacity: 0.4;
+}
+
+.band-cell .screen-body {
+  min-height: 140px;
+}
+
+/* recording: the heads in the clip's grid (set on the element), and nothing else */
+.band.recording .band-main {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.band.recording .band-edit {
+  display: none;
+}
+
+.band-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.band-song {
+  display: flex;
+  align-items: end;
+  gap: 10px;
+}
+
+.band-song label,
+.band-scat {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.band-song input[type="number"] {
+  width: 76px;
+  padding: 5px 8px;
+  background: #000;
+  color: var(--blue);
+  border: 1px solid var(--frame);
+}
+
+.band-song button {
+  margin-left: auto;
+}
+
+.band-hint,
+.band-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--label-quiet);
+}
+
+.band-error {
+  color: var(--amber);
+  white-space: pre-wrap;
+}
+
+.band-part {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+}
+
+.band-picker {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+}
+
+.band-picker .menu select {
+  width: 100%;
+}
+
+.band-search {
+  display: flex;
+  gap: 6px;
+}
+
+.band-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+}
+
+.band-results {
+  display: grid;
+  gap: 2px;
+  max-height: 180px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.band-results button {
+  width: 100%;
+  padding: 5px 8px;
+  text-align: left;
+  font-size: 12px;
+  background: none;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+
+.band-results button:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+
+.band-file input {
+  max-width: 150px;
+  font-size: 11px;
+  text-transform: none;
+}
+
+.band-more summary {
+  cursor: pointer;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.band-more {
+  position: relative;
+  align-self: end;
+  padding-bottom: 6px;
+}
+
+.band-more-panel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 5;
+  display: grid;
+  gap: 8px;
+  width: 380px;
+  padding: 10px;
+  background: #000;
+  border: 1px solid var(--line-strong);
+}
+
+/* the song box in a song's top bar */
+.band-top {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.band-top .wordmark {
+  text-decoration: none;
+}
+
+.band-top .band-picker {
+  display: flex;
+  flex: 1 1 560px;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 14px;
+  margin-left: auto;
+  padding: 0;
+  border: none;
+}
+
+.band-top .band-make {
+  flex: 1 1 300px;
+}
+
+.band-top .band-hint {
+  flex-basis: 100%;
+}
+
+/* the home page: the song box in the middle, the saved songs under it */
+.band-home {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.band-picker.home {
+  align-self: center;
+  justify-self: center;
+  width: min(720px, 92vw);
+  gap: 16px;
+  padding: 0;
+  border: none;
+}
+
+.band-ask {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  color: var(--text);
+}
+
+.band-picker.home .band-make input {
+  padding: 12px 14px;
+  font-size: 17px;
+}
+
+.band-saved {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.band-saved a {
+  display: block;
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  text-decoration: none;
+  text-transform: uppercase;
+}
+
+.band-saved a:hover {
+  border-color: var(--text);
+}
+
+.band-video {
+  flex: none;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--green);
+}
+
+.band-part-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.band-part-top input[type="text"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 8px;
+}
+
+.band-part textarea {
+  resize: vertical;
+  padding: 5px 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.band-scat input {
+  padding: 4px 8px;
+  text-transform: none;
+}
+
+@media (max-width: 900px) {
+  .band-main {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 40%);
+  }
+  .band-heads {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 720px) {
   .duet {
     padding: 4px 8px max(8px, env(safe-area-inset-bottom));

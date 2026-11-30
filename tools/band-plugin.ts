@@ -1,0 +1,269 @@
+/**
+ * The dev server's band routes, for the band page (`?band=<id>`). The work itself runs in
+ * tools/band.ts (as Bun, outside Vite's config bundle, since it loads the engine's wasm):
+ *
+ *   GET  /band/songs                  the songs in public/shows: [{ id, title }]
+ *   GET  /band/search?q=…             MIDI files on bitmidi.com: [{ name, url }]
+ *   POST /band/render?id=…            body: the song; saves it, sings it, answers the show
+ *   POST /band/import?title=…&start=…&length=…&harmonies=…[&url=…]
+ *                                     body: a MIDI file (or fetched from url); answers { id, warnings }
+ *   POST /band/make?q=…&start=…&length=…&harmonies=…
+ *                                     finds the song's MIDI files on bitmidi.com, imports the best
+ *   POST /band/video?id=…&name=…&fps=…&frames=…&gains=…
+ *                                     body: a clip made frame by frame (H.264, no sound): the parts'
+ *                                     tracks are mixed under it at `gains`; answers { url } of it made
+ *   POST /band/video?id=…&name=…      body: a clip the page recorded live; answers { url } of it remade
+ *                                     as Instagram takes it (H.264 High, yuv420p, constant 30 fps, AAC),
+ *                                     about 95 MB at most however long the song
+ *   GET  /shows/…                     the songs' files, served here: Vite doesn't watch public/shows
+ *                                     (vite.config.ts), so it wouldn't know of a song made since it started
+ */
+import { execFile } from "node:child_process";
+import { createReadStream } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Plugin } from "vite";
+
+const ROOT = process.cwd();
+const SHOWS = join(ROOT, "public/shows");
+const BUN = process.versions.bun ? process.execPath : "bun";
+const TYPES: Record<string, string> = { ".json": "application/json", ".wav": "audio/wav", ".mp4": "video/mp4", ".mid": "audio/midi" };
+
+function band(args: string[]): Promise<unknown> {
+  return new Promise((ok, fail) =>
+    execFile(BUN, ["tools/band.ts", ...args], { cwd: ROOT, maxBuffer: 1 << 26 }, (err, out, stderr) => (err ? fail(new Error(stderr.trim() || err.message)) : ok(JSON.parse(out)))),
+  );
+}
+
+function ffmpeg(args: string[]): Promise<void> {
+  return new Promise((ok, fail) => execFile("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], (err, _out, stderr) => (err ? fail(new Error(stderr.trim() || err.message)) : ok())));
+}
+
+function body(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((ok, fail) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => ok(Buffer.concat(chunks)));
+    req.on("error", fail);
+  });
+}
+
+async function exists(path: string): Promise<boolean> {
+  return stat(path).then(() => true, () => false);
+}
+
+async function songs(): Promise<{ id: string; title: string }[]> {
+  await mkdir(SHOWS, { recursive: true });
+  const list = [];
+  for (const id of (await readdir(SHOWS)).sort()) {
+    const file = join(SHOWS, id, "song.json");
+    if (await exists(file)) list.push({ id, title: (JSON.parse(await readFile(file, "utf8")) as { title?: string }).title ?? id });
+  }
+  return list;
+}
+
+async function search(q: string): Promise<{ name: string; url: string }[]> {
+  const r = await fetch("https://bitmidi.com/api/midi/search?page=0&q=" + encodeURIComponent(q));
+  if (!r.ok) throw new Error("bitmidi.com search failed: " + r.status);
+  const found = (await r.json()) as { result: { results: { name: string; downloadUrl: string }[] } };
+  return found.result.results.map((m) => ({ name: m.name, url: "https://bitmidi.com" + m.downloadUrl }));
+}
+
+/** a new folder name for a song: its title, made unique */
+async function newId(title: string): Promise<string> {
+  const base = title.toLowerCase().replace(/\.(mid|midi|kar)$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "song";
+  let id = base;
+  for (let n = 2; await exists(join(SHOWS, id)); n++) id = base + "-" + n;
+  return id;
+}
+
+/** A song from MIDI bytes (and another file's lyrics, if it has none): a new folder, its parts made and sung. */
+async function importBytes(bytes: Buffer, title: string, q: URLSearchParams, source?: string, lyrics?: Buffer): Promise<{ id: string; warnings: string[] }> {
+  if (bytes.subarray(0, 4).toString("latin1") !== "MThd") throw new Error("that isn't a MIDI file");
+  const id = await newId(title);
+  await mkdir(join(SHOWS, id), { recursive: true });
+  await writeFile(join(SHOWS, id, "source.mid"), bytes);
+  if (lyrics) await writeFile(join(SHOWS, id, "lyrics.mid"), lyrics);
+  // a song without lyrics in its files looks them up by what was asked for (or the file's title)
+  const options = ["--title", title, "--start", q.get("start") || "0", "--length", q.get("length") || "0", "--harmonies", q.get("harmonies") || "0", "--lyrics-search", q.get("q") || title];
+  let imported = (await band(["import", id, ...options, ...(source ? ["--source", source] : [])])) as { id: string; warnings: string[]; borrowed?: number };
+  // lyrics that mostly didn't land on this file's melody (often another song of the same name): the
+  // file is sung without them
+  if (lyrics && (imported.borrowed ?? 0) < 0.58) {
+    await rm(join(SHOWS, id, "lyrics.mid"), { force: true });
+    const lender = (source ?? "").replace(/^.*, with the lyrics of /, "");
+    imported = (await band(["import", id, ...options, "--source", (source ?? "").replace(/, with the lyrics of .*$/, "")])) as typeof imported;
+    imported.warnings.push("The lyrics of " + (lender || "the karaoke file") + " didn't match this melody, so the voices sing without words.");
+  }
+  try {
+    await band(["render", id]);
+    return imported;
+  } catch (e) {
+    // a part that wouldn't sing: the song still opens, to fix that part
+    return { id, warnings: [...imported.warnings, e instanceof Error ? e.message : String(e)] };
+  }
+}
+
+async function importSong(req: IncomingMessage, q: URLSearchParams): Promise<unknown> {
+  const url = q.get("url");
+  if (url && !/^https?:\/\//.test(url)) throw new Error("a MIDI link must start with http:// or https://");
+  const r = url ? await fetch(url) : null;
+  if (r && !r.ok) throw new Error(url + ": " + r.status);
+  const bytes = r ? Buffer.from(await r.arrayBuffer()) : await body(req);
+  return importBytes(bytes, (q.get("title") || "Song").replace(/\.(mid|midi|kar)$/i, ""), q, url ?? undefined);
+}
+
+/**
+ * The song asked for by name: of the first ten MIDI files found for it, the best arrangement (its
+ * voice tracks count most) made into a band, with the lyrics of the best file that has them if it
+ * has none.
+ */
+async function makeSong(q: URLSearchParams): Promise<unknown> {
+  const name = (q.get("q") ?? "").trim();
+  if (!name) throw new Error("name a song");
+  // the files named for the song (others the search turns up are other songs), else whatever it found
+  const all = await search(name);
+  const named = all.filter((m) => namesSong(m.name, name));
+  const found = (named.length ? named : all).slice(0, 10);
+  if (!found.length) throw new Error("no MIDI files found on bitmidi.com for " + JSON.stringify(name));
+  const dir = await mkdtemp(join(tmpdir(), "band-"));
+  try {
+    await Promise.all(
+      found.map(async (m, i) => {
+        const r = await fetch(m.url).catch(() => null);
+        if (r?.ok) await writeFile(join(dir, i + ".mid"), Buffer.from(await r.arrayBuffer()));
+      }),
+    );
+    const rated = (await band(["pick", dir])) as { file: string; score: number; arrangement: number; lyrics: boolean; summary: string }[];
+    if (!rated.length) throw new Error("none of the MIDI files found for " + JSON.stringify(name) + " could be read");
+    const arrangement = rated.reduce((a, b) => (b.arrangement > a.arrangement ? b : a));
+    const words = arrangement.lyrics ? undefined : rated.find((r) => r.lyrics);
+    const describe = (r: { file: string; summary: string }) => found[Number(r.file.split(".")[0])].name + " (" + r.summary + ")";
+    const source = describe(arrangement) + " from bitmidi.com" + (words ? ", with the lyrics of " + describe(words) : "");
+    return await importBytes(await readFile(join(dir, arrangement.file)), name, q, source, words ? await readFile(join(dir, words.file)) : undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** the largest a clip should be (bytes): what can be sent and posted without trouble */
+const CLIP_BYTES = 95e6;
+
+/** the mix's level before its limiter, as the page plays it (BandPage MASTER) */
+const MASTER = 0.45;
+
+/**
+ * H.264 within CLIP_BYTES over `seconds`, as Instagram, TikTok and Shorts take it: video-range
+ * yuv420p, constant `fps`, AAC. A live recording (`fullRange`) is full-range, so it's brought into
+ * video range; a clip made frame by frame is in video range already (squeezed again, black goes grey).
+ */
+function postable(seconds: number, fps: number, fullRange: boolean): string[] {
+  // the video's bitrate is what the size allows over the clip's length, less the sound's 192 kbit/s
+  const kbps = Math.max(1500, Math.min(fps > 30 ? 14000 : 8000, Math.floor((CLIP_BYTES * 8) / seconds / 1000) - 192));
+  return ["-vf", fullRange ? "scale=in_range=pc:out_range=tv,format=yuv420p" : "format=yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+    "-c:v", "libx264", "-profile:v", "high", "-r", String(fps), "-fps_mode", "cfr", "-preset", "medium",
+    "-b:v", kbps + "k", "-maxrate", Math.round(kbps * 1.3) + "k", "-bufsize", kbps * 2 + "k",
+    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart"];
+}
+
+/**
+ * A clip made into a video for posting; answers where the page can fetch it. One made frame by frame
+ * (`fps` given) comes without sound: the parts' tracks are mixed under it at `gains` (as the page
+ * mixes them, then limited and brought to -14 LUFS, the loudness the apps play at). One recorded live
+ * has its sound, and a variable frame rate the remake makes constant at 30 fps.
+ */
+async function video(req: IncomingMessage, id: string, name: string, q: URLSearchParams): Promise<{ url: string }> {
+  const dir = join(SHOWS, id, "videos");
+  await mkdir(dir, { recursive: true });
+  const raw = join(dir, name + ".recorded");
+  const out = join(dir, name + ".mp4");
+  await writeFile(raw, await body(req));
+  try {
+    const fps = Number(q.get("fps"));
+    if (fps > 0) {
+      const seconds = Number(q.get("frames")) / fps;
+      const gains = (q.get("gains") ?? "").split(",").map(Number);
+      const show = JSON.parse(await readFile(join(SHOWS, id, "show.json"), "utf8")) as { voices: { audio: string }[] };
+      const tracks = show.voices.flatMap((v) => ["-i", join(SHOWS, id, v.audio)]);
+      const levels = show.voices.map((_, i) => "[" + (i + 1) + ":a]volume=" + (Number.isFinite(gains[i]) ? gains[i] : 1) * MASTER + "[a" + i + "]");
+      const mix = show.voices.map((_, i) => "[a" + i + "]").join("") + "amix=inputs=" + show.voices.length + ":normalize=0:duration=longest,alimiter=limit=0.9,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[mix]";
+      // the mix goes in the filter graph; the picture is only re-encoded
+      const graph = levels.join(";") + ";" + mix;
+      await ffmpeg(["-r", String(fps), "-f", "h264", "-i", raw, ...tracks, "-filter_complex", graph, "-map", "0:v", "-map", "[mix]", "-t", seconds.toFixed(3), ...postable(seconds, fps, false), out]);
+    } else {
+      const seconds = await new Promise<number>((ok, fail) =>
+        execFile("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", raw], (err, text) => (err ? fail(err) : ok(Number(text) || 60))),
+      );
+      await ffmpeg(["-i", raw, ...postable(seconds, 30, true), out]);
+    }
+  } finally {
+    await rm(raw, { force: true });
+  }
+  return { url: "/shows/" + id + "/videos/" + name + ".mp4" };
+}
+
+export function bandRoutes(): Plugin {
+  const busy = new Set<string>();
+  return {
+    name: "band-routes",
+    configureServer(server) {
+      server.middlewares.use("/shows", (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        const path = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
+        if (path.includes("..")) return next();
+        const file = join(SHOWS, path);
+        stat(file).then(
+          (s) => {
+            if (!s.isFile()) return next();
+            res.setHeader("Content-Type", TYPES[extname(file)] ?? "application/octet-stream");
+            res.setHeader("Content-Length", s.size);
+            res.setHeader("Cache-Control", "no-store");
+            createReadStream(file).pipe(res);
+          },
+          () => next(),
+        );
+      });
+      server.middlewares.use("/band", (req: IncomingMessage, res: ServerResponse) => {
+        const url = new URL(req.url ?? "/", "http://x");
+        const q = url.searchParams;
+        const answer = (status: number, data: unknown) => {
+          res.statusCode = status;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify(data));
+        };
+        const run = (work: Promise<unknown>) => work.then((data) => answer(200, data), (e: unknown) => answer(400, { error: e instanceof Error ? e.message : String(e) }));
+        const id = q.get("id") ?? "";
+        if (req.method === "GET" && url.pathname === "/songs") return run(songs());
+        if (req.method === "GET" && url.pathname === "/search") return run(search(q.get("q") ?? ""));
+        if (req.method === "POST" && url.pathname === "/import") return run(importSong(req, q));
+        if (req.method === "POST" && url.pathname === "/make") return run(makeSong(q));
+        if (req.method === "POST" && url.pathname === "/video" && /^[\w-]+$/.test(id) && /^[\w-]+$/.test(q.get("name") ?? "")) return run(video(req, id, q.get("name")!, q));
+        if (req.method === "POST" && url.pathname === "/render" && /^[\w-]+$/.test(id)) {
+          if (busy.has(id)) return answer(409, { error: "already rendering this song" });
+          busy.add(id);
+          return run(
+            body(req)
+              .then((song) => writeFile(join(SHOWS, id, "song.json"), JSON.stringify(JSON.parse(song.toString()), null, 2) + "\n"))
+              .then(() => band(["render", id])),
+          ).finally(() => busy.delete(id));
+        }
+        answer(404, { error: "no such band route" });
+      });
+    },
+  };
+}
+/**
+ * Whether a file found for a song is that song: its name has every word asked for, as many times
+ * (so "monday monday" isn't "Manic Monday"), a word matching one it starts or is started by
+ * ("dreamin", "dreaming"); "the", "a", "an", "and", "of" aside.
+ */
+function namesSong(file: string, asked: string): boolean {
+  const words = (s: string) => (s.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => !["the", "a", "an", "and", "of", "by"].includes(w));
+  const have = words(file.replace(/\.(mid|midi|kar)$/i, ""));
+  return words(asked).every((w) => {
+    const i = have.findIndex((h) => h === w || (Math.min(h.length, w.length) >= 4 && (h.startsWith(w) || w.startsWith(h))));
+    return i >= 0 && have.splice(i, 1).length > 0;
+  });
+}
+

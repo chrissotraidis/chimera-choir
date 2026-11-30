@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "bun run wasm && vite --host 127.0.0.1",
+    "band": "bun run wasm && vite --host 127.0.0.1 --open /?band=",
     "build": "bun run wasm && tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "test": "bun run wasm && cargo test --workspace && bun test tests",
@@ -14,6 +15,7 @@
     "wasm": "cargo build -p chimera-wasm --release --target wasm32-unknown-unknown && cp target/wasm32-unknown-unknown/release/chimera_wasm.wasm src/wasm/chimera.wasm"
   },
   "dependencies": {
+    "@tonejs/midi": "^2.0.28",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "three": "0.186.1",

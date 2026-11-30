@@ -776,6 +776,78 @@ pub fn beatbox(ctx: &Ctx, a: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// A beat from a JSON file, on the same clock as `render notes`: `{"bpm", "beat", "t0"?}`, the beat
+/// in the beatbox notation (sixteenth-note steps, "." a rest, "|" a bar line), as long as it needs
+/// to be: unlike the sequencer's loop it plays once, through to its last step. Step 0 sounds at
+/// `t0` (default 0.3 s, as `render notes`), so a beat and the melodies of one song line up.
+/// `render beat <in.json> <out> [body] [--tele voice.tele]`
+pub fn beat(ctx: &Ctx, a: &[String]) -> Result<(), String> {
+    let mut tele_out: Option<String> = None;
+    let mut rest = Vec::new();
+    let mut it = a.iter();
+    while let Some(x) = it.next() {
+        if x == "--tele" {
+            tele_out = Some(it.next().ok_or("--tele needs a file")?.clone());
+        } else {
+            rest.push(x.clone());
+        }
+    }
+    let a = &rest[..];
+    let input = a.first().ok_or("render beat <in.json> <out> [male|female|child] [--tele voice.tele]")?;
+    let out_name = wav_name(arg(a, 1, "out/beat"));
+    let body_name = arg(a, 2, "male");
+    let b = body(body_name)?;
+    let text = std::fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
+    let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{input}: {e}"))?;
+    let bpm = j["bpm"].as_f64().ok_or("bpm missing")?;
+    let t0 = j["t0"].as_f64().unwrap_or(0.3);
+    // parse_beat stops at the sequencer's longest loop, so each bar is read on its own
+    let steps: Vec<Option<BeatStep>> = j["beat"].as_str().ok_or("beat missing")?.split('|').flat_map(parse_beat).collect();
+    if steps.iter().all(Option::is_none) {
+        return Err("the beat has no sounds".into());
+    }
+    let mut player = BeatPlayer::new();
+    player.body = body_name.into();
+    let step_dur = 60.0 / bpm / 4.0;
+    let mut v = HumanVoice::new(FS, b, 2);
+    v.set_articulation(&beat_ready(body_name.into()), None);
+    v.set_source(&SourcePatch { f0: Some(100.0), voiced: Some(true), pressure: Some(8.0), ..Default::default() });
+    v.set_gate(0.0);
+    let n = js_round(FS * (t0 + steps.len() as f64 * step_dur + 0.6)) as usize;
+    let mut out = vec![0f32; n];
+    let mut rec = if tele_out.is_some() { Some(TeleRecorder::new(&mut v)) } else { None };
+    let mut gs: Vec<Gesture> = Vec::new();
+    let mut next = 0usize;
+    let mut pos = 0usize;
+    // as the sequencer does: each step's gestures go in once its hit is within the horizon, and a
+    // sustained sound (hum, open hat) lasts until the next sound
+    for block in out.chunks_mut(128) {
+        while next < steps.len() && t0 + next as f64 * step_dur <= v.clock + BeatPlayer::HORIZON {
+            if let Some(cell) = &steps[next] {
+                let rests = steps[next + 1..].iter().take_while(|s| s.is_none()).count();
+                gs.clear();
+                player.gestures(cell, t0 + next as f64 * step_dur, (1 + rests) as f64 * step_dur, &mut gs);
+                v.schedule(&gs);
+            }
+            next += 1;
+        }
+        v.render(block);
+        pos += block.len();
+        if let Some(r) = rec.as_mut()
+            && pos % TELE_HOP == 0
+        {
+            r.snap(&mut v)?;
+        }
+    }
+    ctx.write_wav(&out_name, &out)?;
+    println!("{out_name}: {} s, peak {}, {} steps", fixed(n as f64 / FS, 2), fixed(peak(&out), 3), steps.len());
+    if let (Some(path), Some(r)) = (&tele_out, rec) {
+        std::fs::write(path, r.bytes(body_mix(body_name)?)).map_err(|e| format!("{path}: {e}"))?;
+        println!("{path}: {} telemetry frames every {TELE_HOP} samples", r.frames);
+    }
+    Ok(())
+}
+
 /// A creature's sustained note and calls; level, stability and pitch.
 /// `render creature [creatureId] [outdir]`
 pub fn creature(ctx: &Ctx, a: &[String]) -> Result<(), String> {

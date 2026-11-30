@@ -14,6 +14,9 @@
  *                                     body: a clip made frame by frame (H.264, no sound): the parts'
  *                                     tracks are mixed under it at `gains`; answers { url } of it made
  *   POST /band/video?id=…&name=…      body: a clip the page recorded live; answers { url } of it remade
+ *   POST /band/align?id=…&name=…      body: a recording of the song (one you have); measured
+ *                                     (tools/band-align.py) so the lead sings as it does there,
+ *                                     then the song is made again and sung; answers { warnings }
  *                                     as Instagram takes it (H.264 High, yuv420p, constant 30 fps, AAC),
  *                                     about 95 MB at most however long the song
  *   GET  /shows/…                     the songs' files, served here: Vite doesn't watch public/shows
@@ -226,6 +229,30 @@ async function video(req: IncomingMessage, id: string, name: string, q: URLSearc
   return { url: "/shows/" + id + "/videos/" + name + ".mp4" };
 }
 
+const ALIGN_PYTHON = join(process.env.HOME ?? "", ".cache/chimera-band/.venv/bin/python");
+
+/**
+ * A recording of the song measured, and the song made from it again: the recording is kept beside the
+ * song (gitignored, as the song is), its stems in recording/, the measurements in recording.json.
+ */
+async function align(req: IncomingMessage, id: string, name: string): Promise<unknown> {
+  const dir = join(SHOWS, id);
+  if (!(await exists(join(dir, "timed-lyrics.json")))) throw new Error("this song has no timed lyrics to match the recording's words against");
+  if (!(await exists(ALIGN_PYTHON))) throw new Error("matching a recording needs its tools: run tools/band-align-setup.sh");
+  const ext = (name.match(/\.(mp3|m4a|wav|aiff?|flac|aac|ogg)$/i)?.[1] ?? "mp3").toLowerCase();
+  const recording = join(dir, "recording." + ext);
+  await writeFile(recording, await body(req));
+  await new Promise<void>((ok, fail) =>
+    execFile(ALIGN_PYTHON, ["tools/band-align.py", recording, join(dir, "source.mid"), join(dir, "timed-lyrics.json"), join(dir, "recording.json"), "--work", join(dir, "recording")], { cwd: ROOT, maxBuffer: 1 << 26 }, (err, _out, stderr) =>
+      err ? fail(new Error(stderr.trim().split("\n").slice(-3).join(" ") || err.message)) : ok(),
+    ),
+  );
+  const song = JSON.parse(await readFile(join(dir, "song.json"), "utf8")) as { title: string; source?: string };
+  const imported = (await band(["import", id, "--title", song.title, "--source", (song.source ?? "").replace(/; words from .*$/, "") + "; timed from your recording"])) as { warnings: string[] };
+  await band(["render", id]);
+  return imported;
+}
+
 export function bandRoutes(): Plugin {
   const busy = new Set<string>();
   return {
@@ -260,6 +287,7 @@ export function bandRoutes(): Plugin {
         if (req.method === "GET" && url.pathname === "/search") return run(search(q.get("q") ?? ""));
         if (req.method === "POST" && url.pathname === "/import") return run(importSong(req, q));
         if (req.method === "POST" && url.pathname === "/make") return run(makeSong(q));
+        if (req.method === "POST" && url.pathname === "/align" && /^[\w-]+$/.test(id)) return run(align(req, id, q.get("name") ?? ""));
         if (req.method === "POST" && url.pathname === "/video" && /^[\w-]+$/.test(id) && /^[\w-]+$/.test(q.get("name") ?? "")) return run(video(req, id, q.get("name")!, q));
         if (req.method === "POST" && url.pathname === "/render" && /^[\w-]+$/.test(id)) {
           if (busy.has(id)) return answer(409, { error: "already rendering this song" });

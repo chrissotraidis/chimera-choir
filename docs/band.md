@@ -24,6 +24,26 @@ bun run band          # builds the wasm and opens http://127.0.0.1:5317/?band=
    own tracks under it at -14 LUFS and saves an MP4 under about 95 MB in
    `public/shows/<song>/videos/`.
 
+## Match a recording (for the lead to sing as the record does)
+
+A MIDI arrangement's tune is a simplification of the singing, and lyric sites time only whole lines,
+so without a recording the words are fitted to the MIDI tune: the rhythm is close, the entries and
+the bends are guesses. With a recording of the song you have, **Match a recording** on the song's
+page measures the real vocal (`tools/band-align.py`, once: `tools/band-align-setup.sh`):
+
+1. Demucs separates the vocal from the band.
+2. Whisper hears what words it can; they place each lyric line in the recording. Then wav2vec2
+   force-aligns each line's known words in its stretch of the vocal.
+3. pyin tracks the vocal's pitch every 11.6 ms.
+4. The MIDI file's timeline is fitted to the record (its singing-range parts against the vocal's
+   onsets; of the strongest fits, the one most heard words land on).
+
+The lead is then built from that: each syllable at its time and pitch on the record, bends within a
+syllable sung as held notes, octave slips in the pitch tracking corrected, and the voice chosen by
+the range. The MIDI file's own stand-ins for the singer (a voice track doubling the tune) go, and an
+instrument doubling it keeps only its own playing. The recording, its stems and the measurements stay
+in the song's folder in `public/shows/` (gitignored); the video's voices are all CHIMERA's.
+
 ## What Make does
 
 `tools/band-plugin.ts` (the dev server's `/band/*` routes) and `tools/band.ts` (the CLI), with

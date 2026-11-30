@@ -32,13 +32,24 @@ export interface MidiImport {
   lyricsFrom?: Uint8Array;
   /** the song's lyric lines timed on a recording `duration` s long (from a lyrics site), for a file with no lyrics of its own or borrowed */
   timedLyrics?: { duration: number; lines: { time: number; text: string }[] };
+  /** a recording of the song measured by tools/band-align.py: the lead is sung as it is there */
+  sung?: Alignment;
   /** the syllables `render notes` will read in a text (the engine's lyricsToSyllables) */
   syllables: (text: string) => number;
 }
 
 type Note = { start: number; end: number; midi: number };
+
+/** a recording measured (tools/band-align.py): its words' times, its vocal's pitch, its timeline against the MIDI file's */
+export interface Alignment {
+  words: { text: string; line: number; start: number; end: number; heard?: boolean }[];
+  /** the vocal's pitch (MIDI note, fractional) every `hop` s; null where it isn't voiced */
+  f0: { hop: number; midi: (number | null)[] };
+  /** recording seconds = MIDI seconds × scale + offset */
+  warp: { scale: number; offset: number; score: number };
+}
 type Piece = { step: number; text: string; endsWord: boolean; lineStart: boolean };
-type Line = { name: string; family: string; notes: Note[]; low: boolean; vocal: boolean; lyrics?: string; harmony?: boolean; doubled?: boolean; together?: boolean; track: number };
+type Line = { name: string; family: string; notes: Note[]; low: boolean; vocal: boolean; lyrics?: string; harmony?: boolean; doubled?: boolean; together?: boolean; recorded?: boolean; track: number };
 
 /**
  * heads a song gets at most: a clip shows nine at a time (the rest take turns in their boxes), and
@@ -509,6 +520,107 @@ function fitWordsAt(notes: Note[], words: TimedWord[], scat: string, syllables: 
   return syllables(lyrics) === notes.length ? lyrics : null;
 }
 
+/**
+ * The lead as a recording sings it: each word at its time there, its syllables split where the pitch
+ * moves (more than 0.7 of a semitone over 35 ms) or the voice stops, nearest an even split of the
+ * word, else evenly; the last syllable held while the voice goes on near its pitch, up to the next
+ * word. Within a syllable, each run of 100 ms or more on another semitone (of the pitch smoothed
+ * over five frames) is a note of its own, the vowel held onto it, as a melisma: the bends are sung.
+ * A syllable more than 7 semitones from the median of the eight before it is taken as the pitch
+ * tracker's octave error and moved toward them. `stepAt` turns recording seconds into this file's
+ * steps. The notes (one at a time) and lyrics, a new lyric line where the words reach a new line.
+ */
+function leadFromRecording(a: Alignment, stepAt: (t: number) => number, syllables: (t: string) => number): { notes: Note[]; lyrics: string } {
+  const { hop, midi } = a.f0;
+  const frame = (t: number) => Math.max(0, Math.min(midi.length - 1, Math.round(t / hop)));
+  const at = (t: number) => midi[frame(t)];
+  // the pitch smoothed over five frames (a median: a lone wrong frame doesn't count)
+  const smooth = (t: number) => {
+    const v: number[] = [];
+    for (let i = frame(t) - 2; i <= frame(t) + 2; i++) if (midi[i] !== null && midi[i] !== undefined) v.push(midi[i]!);
+    return v.length >= 3 ? v.sort((x, y) => x - y)[v.length >> 1] : null;
+  };
+  const median = (t0: number, t1: number) => {
+    const v: number[] = [];
+    for (let i = frame(t0); i <= frame(t1); i++) if (midi[i] !== null) v.push(midi[i]!);
+    return v.length ? v.sort((x, y) => x - y)[v.length >> 1] : null;
+  };
+  const words = a.words.filter((w) => syllables(w.text) > 0).sort((x, y) => x.start - y.start);
+  const entries: SungNote[] = [];
+  const recent: number[] = [];
+  let lastLine = -1;
+  /** a pitch moved by octaves toward the median of the recent ones */
+  const inOctave = (p: number) => {
+    if (recent.length < 3) return p;
+    const m = [...recent].sort((x, y) => x - y)[recent.length >> 1];
+    while (p - m > 7) p -= 12;
+    while (m - p > 7) p += 12;
+    return p;
+  };
+  words.forEach((w, i) => {
+    const n = syllables(w.text);
+    const next = words[i + 1]?.start ?? w.end + 1;
+    const s = w.start, e = Math.max(w.end, s + 0.06 * n);
+    // where the pitch moves or the voice stops, within the word
+    const cuts: number[] = [];
+    for (let t = s + 0.05; t < e - 0.05; t += hop) {
+      const p = at(t - 0.035), q = at(t);
+      if ((p === null) !== (q === null) || (p !== null && q !== null && Math.abs(p - q) > 0.7)) cuts.push(t);
+    }
+    const bounds = [s];
+    for (let k = 1; k < n; k++) {
+      const even = s + ((e - s) * k) / n;
+      const near = cuts.filter((c) => c > bounds[bounds.length - 1] + 0.04 && Math.abs(c - even) < (0.4 * (e - s)) / n).sort((x, y) => Math.abs(x - even) - Math.abs(y - even))[0];
+      bounds.push(near ?? even);
+    }
+    bounds.push(e);
+    const startsLine = w.line > lastLine;
+    lastLine = Math.max(lastLine, w.line);
+    for (let k = 0; k < n; k++) {
+      let end = bounds[k + 1];
+      const whole = median(bounds[k], end) ?? recent[recent.length - 1] ?? median(s - 0.3, e + 0.3);
+      if (whole === null) return;
+      const p = inOctave(whole);
+      // the word's last syllable held while the voice carries on near its pitch
+      if (k === n - 1) while (end + hop < next && at(end) !== null && Math.abs(inOctave(at(end)!) - p) < 1) end += hop;
+      // the syllable's runs on one semitone (100 ms or more; shorter ones join the run before)
+      const runs: { t: number; m: number }[] = [];
+      for (let t = bounds[k]; t < end; t += hop) {
+        const q = smooth(t);
+        const m = q === null ? (runs[runs.length - 1]?.m ?? Math.round(p)) : Math.round(inOctave(q));
+        if (!runs.length || runs[runs.length - 1].m !== m) runs.push({ t, m });
+      }
+      const kept = runs.filter((r, j) => j === 0 || (runs[j + 1]?.t ?? end) - r.t >= 0.1);
+      if (!kept.length) kept.push({ t: bounds[k], m: Math.round(p) });
+      kept[0].m = Math.round(p);
+      kept.forEach((r, j) => {
+        const until = kept[j + 1]?.t ?? end;
+        entries.push({ note: { start: Math.round(stepAt(r.t)), end: Math.round(stepAt(until)), midi: r.m }, token: j > 0 ? "-" : k === 0 ? w.text : null, lineStart: j === 0 && k === 0 && startsLine });
+      });
+      recent.push(p);
+      if (recent.length > 8) recent.shift();
+    }
+  });
+  // one note at a time, each at least a step long, in order; a held note that lands on the same step
+  // as the one before it is dropped (it has no length to sing)
+  entries.sort((x, y) => x.note.start - y.note.start);
+  const out: SungNote[] = [];
+  for (const e of entries) {
+    const prev = out[out.length - 1];
+    if (prev && e.note.start <= prev.note.start) {
+      if (e.token === "-") continue;
+      e.note.start = prev.note.start + 1;
+    }
+    e.note.end = Math.max(e.note.start + 1, e.note.end);
+    if (prev && prev.note.end > e.note.start) prev.note.end = e.note.start;
+    out.push(e);
+  }
+  const kept = out.filter((e) => e.note.start >= 0);
+  while (kept.length && kept[0].token === "-") kept.shift();
+  if (kept.length && kept[0].token === null) kept[0].token = "ah";
+  return { notes: kept.map((e) => e.note), lyrics: lyricsOf(kept) };
+}
+
 /** a line as the song file writes it: "G3:1 r:.5 | …", bar lines and a new line every four bars */
 function notesText(notes: Note[], barSteps: number): string {
   const out: string[] = [];
@@ -683,6 +795,26 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
     }
   }
 
+  // a recording measured: the lead sings as it does there, and the parts that only stood in for the
+  // voice (the tune doubled on a synth voice or a sax) give up the notes it now sings
+  if (o.sung && !lines.some((l) => l.lyrics)) {
+    const w = o.sung.warp;
+    const lead = leadFromRecording(o.sung, (t) => ((t - w.offset) / w.scale) * (bpm / 60) * STEPS - from, o.syllables);
+    if (lead.notes.length >= 8) {
+      const sung = lead.notes.map((n) => ({ start: n.start, pc: n.midi % 12 }));
+      for (const l of [...lines]) {
+        if (l.low) continue;
+        const stands = l.notes.filter((n) => sung.some((x) => x.pc === n.midi % 12 && Math.abs(x.start - n.start) <= 2 * SIXTEENTH));
+        if (stands.length < 0.4 * l.notes.length) continue;
+        // a voice track that mostly doubles the tune was the arranger's stand-in for the singer: it goes;
+        // an instrument keeps its own playing and gives up the doubled notes
+        l.notes = isVoiceLine(l) ? [] : l.notes.filter((n) => !stands.includes(n));
+        if (l.notes.length < 8) lines.splice(lines.indexOf(l), 1);
+      }
+      lines.unshift({ name: "Lead vocal", family: "ensemble", notes: lead.notes, low: false, vocal: true, lyrics: lead.lyrics, recorded: true, track: -1 });
+    } else warnings.push("The recording's vocal couldn't be measured, so the lyrics are fitted to the MIDI file's tune instead.");
+  }
+
   // a file with no lyrics of its own or borrowed: timed lines from a recording, sung by the line they
   // fit best (a voice track's; failing those, the instrument playing the tune, as many files have it)
   // and the voices moving with it (the same rhythm: a vocal trio sings the words together)
@@ -851,20 +983,22 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
     // woman first; lower, to a man
     const group = groupShift.get(l.family + "/" + tracks[l.track]?.instrument.number);
     const sung: Body[] = !(l === melody && l.lyrics) && median(l) + (group ?? 0) >= 64 ? ["female", "male"] : ["male", "female"];
-    const bodies: Body[] = harmony ? harmony.bodies : l.low ? ["male"] : l.lyrics ? sung : high++ % 2 ? ["child", "female", "male"] : ["female", "child", "male"];
+    // a lead measured from a recording is sung by the voice of its range (from C4 in the middle, a woman's)
+    const bodies: Body[] = l.recorded ? (median(l) >= 60 ? ["female", "male"] : ["male", "female"]) : harmony ? harmony.bodies : l.low ? ["male"] : l.lyrics ? sung : high++ % 2 ? ["child", "female", "male"] : ["female", "child", "male"];
     // a harmony stays where it was set against the melody (the lead's octave, whichever voice sings
     // it); a bass stays down, its lowest notes alone coming up an octave; a sung line pitched above
     // C5 in the middle is a melody written an octave up to be heard (as karaoke files do): it's tried
     // an octave down first
     const highTune = l.lyrics && !harmony && median(l) > 72;
-    const { body, shift } = voiceFor(l.notes, !l.lyrics && isVoiceLine(l) ? sung : bodies, harmony ? [leadShift] : l.low ? [0] : group !== undefined ? [group] : highTune ? [-12, 0, 12, -24] : undefined);
+    // a recorded lead keeps the pitch it's sung at: the voice is the one whose range is nearest it
+    const { body, shift } = voiceFor(l.notes, !l.lyrics && isVoiceLine(l) ? sung : bodies, l.recorded || harmony ? [l.recorded ? 0 : leadShift] : l.low ? [0] : group !== undefined ? [group] : highTune ? [-12, 0, 12, -24] : undefined);
     if (l === melody) leadShift = shift;
     if (shift && !harmony) warnings.push(l.name + " is sung " + Math.abs(shift / 12) + " octave" + (Math.abs(shift) > 12 ? "s " : " ") + (shift > 0 ? "up" : "down") + ", where a " + body + " voice reaches it.");
     const [lo, hi] = RANGE[body];
     const notes = l.notes.map((n) => {
       let m = n.midi + shift;
-      while (!harmony && m < lo) m += 12;
-      while (!harmony && m > hi) m -= 12;
+      while (!harmony && !l.recorded && m < lo) m += 12;
+      while (!harmony && !l.recorded && m > hi) m -= 12;
       return { ...n, midi: m };
     });
     // sung parts are named for what they are: the lead, backing vocals, voices singing without words

@@ -470,6 +470,8 @@ function BandSongPage(props: { id: string }) {
   const [video, setVideo] = useState<string | null>(null);
   /** how far a clip made frame by frame has got (0–1), while it's being made */
   const [progress, setProgress] = useState<number | null>(null);
+  /** what a long job is doing, while it does it */
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [, setTick] = useState(0);
   const headsRef = useRef<HTMLElement>(null);
@@ -530,6 +532,31 @@ function BandSongPage(props: { id: string }) {
 
   const editPart = (i: number, change: Partial<BandPart>) => song && setSong({ ...song, parts: song.parts.map((p, k) => (k === i ? { ...p, ...change } : p)) });
   const flip = (list: boolean[], set: (l: boolean[]) => void, i: number) => set(parts.map((_, k) => (k === i ? !list[k] : !!list[k])));
+
+  /**
+   * Time the lead from a recording of the song the user has: the server separates its vocal, finds
+   * when each word is sung and at what pitch, fits the arrangement to it and sings the song again.
+   */
+  async function matchRecording(file: File) {
+    if (!transport) return;
+    setBusy(true);
+    setError(null);
+    setNotice("Measuring the recording: separating its vocal, finding each word and its pitch. A few minutes for a whole song.");
+    try {
+      const r = await fetch("/band/align?id=" + encodeURIComponent(props.id) + "&name=" + encodeURIComponent(file.name), { method: "POST", body: file });
+      const answer = (await r.json()) as { error?: string };
+      if (!r.ok) throw new Error(answer.error ?? r.statusText);
+      const s = (await (await fetchOk(base + "song.json")).json()) as BandSong;
+      setSong(s);
+      setRendered(renderKey(s));
+      setLoaded(await loadShow(base, transport, s));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setNotice(null);
+      setBusy(false);
+    }
+  }
 
   async function render() {
     if (!song || !transport) return;
@@ -726,6 +753,11 @@ function BandSongPage(props: { id: string }) {
           {song && (
             <>
               {song.source && <p className="band-hint">Made from {song.source}</p>}
+              <label className="band-file">
+                Match a recording of the song you have (times the lead's words and pitch from it)
+                <input type="file" accept="audio/*,.mp3,.m4a,.wav,.aif,.aiff,.flac" disabled={busy || !!recording} onChange={(e) => e.target.files?.[0] && matchRecording(e.target.files[0])} />
+              </label>
+              {notice && <p className="band-hint">{notice}</p>}
               {song.warnings?.map((w) => (
                 <p key={w} className="band-error">
                   {w}

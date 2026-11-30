@@ -35,7 +35,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { Midi } from "@tonejs/midi";
-import { midiToSong, rateMidi } from "./midi-to-band.ts";
+import { midiToSong, rateMidi, type Alignment } from "./midi-to-band.ts";
 
 export interface BandPart {
   name: string;
@@ -201,6 +201,8 @@ if (import.meta.main) {
     } else if (command === "import") {
       const bytes = new Uint8Array(await readFile(join(dir, "source.mid")));
       const lyricsFrom = await readFile(join(dir, "lyrics.mid")).then((b) => new Uint8Array(b), () => undefined);
+      // a recording measured by tools/band-align.py: the lead sings as it does there
+      const sung = await readFile(join(dir, "recording.json"), "utf8").then((t) => JSON.parse(t) as Alignment, () => undefined);
       // lines timed on a recording: found before (kept beside the song), else looked up
       let timedLyrics = await readFile(join(dir, "timed-lyrics.json"), "utf8").then((t) => JSON.parse(t) as TimedLyrics, () => undefined);
       const search = option("--lyrics-search");
@@ -215,6 +217,7 @@ if (import.meta.main) {
         harmonies: Number(option("--harmonies") ?? 0),
         lyricsFrom,
         timedLyrics,
+        sung,
         syllables: await syllableCounter(),
       });
       // where the words came from, if they came from the lyrics site

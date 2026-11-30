@@ -11,6 +11,9 @@ import { V } from "../ui/colors.ts";
 const W = 720, H = 1280;
 /** the band at the foot that holds the wordmark */
 const FOOT = 150;
+
+/** a clip's frame (px): the source is fitted above the foot, which holds `mark` (the wordmark unless given) */
+export type ClipSize = { width: number; height: number; foot: number; mark?: string; markSize?: number };
 const TYPES = ["video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
 
 function pickType(): string | null {
@@ -49,18 +52,18 @@ export class Clip {
    * Starts recording `source()`, read every frame (the face's canvas changes when 2D/3D is
    * toggled); throws (having let go of everything it took) if the browser can't.
    */
-  constructor(source: () => HTMLCanvasElement | null, audio: MediaStream) {
+  constructor(source: () => HTMLCanvasElement | null, audio: MediaStream, size: ClipSize = { width: W, height: H, foot: FOOT }) {
     this.type = pickType()!;
     recording.owner = this;
     try {
-      this.begin(source, audio);
+      this.begin(source, audio, size);
     } catch (e) {
       this.release();
       throw e;
     }
   }
 
-  private begin(source: () => HTMLCanvasElement | null, audio: MediaStream): void {
+  private begin(source: () => HTMLCanvasElement | null, audio: MediaStream, { width: W, height: H, foot: FOOT, mark = "CHIMERA", markSize = (30 * W) / 720 }: ClipSize): void {
     this.frame.width = W;
     this.frame.height = H;
     const ctx = this.frame.getContext("2d")!;
@@ -75,12 +78,12 @@ export class Clip {
         const k = Math.min(W / sw, (H - FOOT) / sh);
         ctx.drawImage(src, (W - sw * k) / 2, (H - FOOT - sh * k) / 2, sw * k, sh * k);
       }
-      label(ctx, "CHIMERA", W / 2, H - FOOT / 2, { size: 30, color: V.blue, weight: "m", ls: 0.34, align: "center" });
+      label(ctx, mark, W / 2, H - FOOT / 2, { size: markSize, color: V.blue, weight: "m", ls: 0.34, align: "center" });
       this.raf = requestAnimationFrame(draw);
     };
     draw();
     this.video = this.frame.captureStream(30).getVideoTracks();
-    this.rec = new MediaRecorder(new MediaStream([...this.video, ...audio.getAudioTracks()]), { mimeType: this.type, videoBitsPerSecond: 5_000_000 });
+    this.rec = new MediaRecorder(new MediaStream([...this.video, ...audio.getAudioTracks()]), { mimeType: this.type, videoBitsPerSecond: Math.round((5_000_000 * W * H) / (720 * 1280)) });
     this.rec.ondataavailable = (e) => e.data.size && this.chunks.push(e.data);
     // a recorder can also stop by itself (an encoder or resource failure): it lets go of the
     // capture and shows the measurements again then, not when the song ends

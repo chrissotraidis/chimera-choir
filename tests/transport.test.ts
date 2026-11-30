@@ -35,6 +35,9 @@ class FakeContext {
     this.sources.push(s);
     return s;
   }
+  createGain() {
+    return { gain: { value: 1 }, connect() {}, disconnect() {} };
+  }
   async decodeAudioData() {
     return { duration: 100 };
   }

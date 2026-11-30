@@ -1,6 +1,8 @@
 /**
- * Plays one decoded track and keeps the one playhead every head reads: what the listener hears
- * now, in seconds into the track. Its own AudioContext (the voice engine doesn't run here).
+ * Plays one decoded track (or several started together, each with its own volume: a band's
+ * parts) and keeps the one playhead every head reads: what the listener hears now, in seconds
+ * into the track. Its own AudioContext (the voice engine doesn't run here). Every track plays
+ * into `output`, which goes to the speakers (a recording can listen to it too).
  *
  * Paused, the playhead is the saved position. Playing, it is that position plus the audible time
  * since the source started (never less than none: the first moments after Play are still in the
@@ -16,8 +18,10 @@ export type TransportState = { playing: boolean; time: number; duration: number;
 
 export class Transport {
   readonly ctx: AudioContext;
-  private buffer: AudioBuffer | null = null;
-  private src: AudioBufferSourceNode | null = null;
+  readonly output: GainNode;
+  private buffers: AudioBuffer[] = [];
+  private gains: GainNode[] = [];
+  private srcs: AudioBufferSourceNode[] = [];
   private offset = 0;
   private startedAt = 0;
   private playing = false;
@@ -27,10 +31,14 @@ export class Transport {
   private generation = 0;
   private wasRunning = false;
   epoch = 0;
+  /** a video made frame by frame sets the time each frame shows: the heads read it as the playhead, playing */
+  renderTime: number | null = null;
   private readonly listeners = new Set<() => void>();
 
   constructor(ctx: AudioContext = new AudioContext({ latencyHint: "playback" })) {
     this.ctx = ctx;
+    this.output = ctx.createGain();
+    this.output.connect(ctx.destination);
     this.ctx.onstatechange = () => {
       const running = this.ctx.state === "running";
       if (this.wasRunning && !running && this.playing) this.pause();
@@ -39,16 +47,36 @@ export class Transport {
   }
 
   async load(data: ArrayBuffer): Promise<void> {
-    this.buffer = await this.ctx.decodeAudioData(data);
+    await this.loadTracks([data]);
+  }
+
+  /** Tracks that play together from sample 0, replacing what was loaded (paused, where it was). */
+  async loadTracks(data: ArrayBuffer[]): Promise<void> {
+    const buffers = await Promise.all(data.map((d) => this.ctx.decodeAudioData(d)));
+    if (this.playing) this.pause();
+    for (const g of this.gains) g.disconnect();
+    this.buffers = buffers;
+    this.gains = buffers.map(() => {
+      const g = this.ctx.createGain();
+      g.connect(this.output);
+      return g;
+    });
+    this.offset = Math.min(this.offset, this.duration);
+    this.epoch++;
     this.emit();
   }
 
+  /** track `i`'s volume (1 as rendered, 0 silent) */
+  setGain(i: number, gain: number): void {
+    if (this.gains[i]) this.gains[i].gain.value = gain;
+  }
+
   get duration(): number {
-    return this.buffer?.duration ?? 0;
+    return Math.max(0, ...this.buffers.map((b) => b.duration));
   }
 
   get isPlaying(): boolean {
-    return this.playing;
+    return this.playing || this.renderTime !== null;
   }
 
   get state(): TransportState {
@@ -66,7 +94,7 @@ export class Transport {
 
   /** Call from the tap itself: iOS only lets a user gesture start audio. */
   play(): void {
-    if (!this.buffer || this.playing) return;
+    if (!this.buffers.length || this.playing) return;
     const gen = ++this.generation;
     preferPlaybackSession();
     this.ctx.resume().catch(() => {
@@ -101,6 +129,7 @@ export class Transport {
 
   /** the audible playhead (s) */
   time(): number {
+    if (this.renderTime !== null) return this.renderTime;
     if (!this.playing) return this.offset;
     const t = Math.min(this.duration, this.offset + Math.max(0, this.audibleNow() - this.startedAt));
     if (this.rendered && t >= this.duration) {
@@ -120,30 +149,36 @@ export class Transport {
   }
 
   private startSource(): void {
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.buffer;
-    src.connect(this.ctx.destination);
-    src.onended = () => {
-      if (this.src === src) this.rendered = true;
-    };
-    this.src = src;
     this.rendered = false;
     this.startedAt = this.ctx.currentTime;
-    src.start(this.startedAt, this.offset);
+    // the longest track's end is the song's
+    const longest = this.buffers.reduce((a, b) => (b.duration > a.duration ? b : a));
+    this.srcs = this.buffers.map((buffer, i) => {
+      const src = this.ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(this.gains[i]);
+      if (buffer === longest)
+        src.onended = () => {
+          if (this.srcs.includes(src)) this.rendered = true;
+        };
+      src.start(this.startedAt, Math.min(this.offset, buffer.duration));
+      return src;
+    });
   }
 
   private stopSource(): void {
-    const src = this.src;
-    this.src = null;
+    const srcs = this.srcs;
+    this.srcs = [];
     this.rendered = false;
-    if (!src) return;
-    src.onended = null;
-    try {
-      src.stop();
-    } catch {
-      // never started (the context was closed)
+    for (const src of srcs) {
+      src.onended = null;
+      try {
+        src.stop();
+      } catch {
+        // never started (the context was closed)
+      }
+      src.disconnect();
     }
-    src.disconnect();
   }
 
   /** the context time being heard now */

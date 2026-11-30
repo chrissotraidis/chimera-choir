@@ -51,6 +51,7 @@ describe("the duet page's Play", () => {
       destination: {},
       currentTime: 0,
       createBufferSource: () => ({ connect() {}, disconnect() {}, start() {}, stop() {}, onended: null, buffer: null }),
+      createGain: () => ({ gain: { value: 1 }, connect() {}, disconnect() {} }),
       decodeAudioData: async () => ({ duration: 10 }),
       resume: async () => {
         typeAtResume = session.type;

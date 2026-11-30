@@ -42,6 +42,13 @@ export interface HeadFeed {
 
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
 
+/**
+ * Driving the 3D heads by hand, a frame at a time, instead of with the screen's refresh: a video made
+ * frame by frame (the band page's clips) sets `manual` and calls each head's `step` with the time
+ * (ms) of the frame it's making, so every frame is drawn however long drawing it takes.
+ */
+export const headDriver = { manual: false, steps: new Set<(now: number) => void>() };
+
 export function AnatomyView3D(props: { slots?: SlotsFn; info?: InfoFn; showFormants?: boolean; overlay?: OverlayFn; feed?: HeadFeed; readouts?: boolean; view?: ViewFlags }) {
   const feedRef = useRef<HeadFeed | undefined>(props.feed);
   feedRef.current = props.feed;
@@ -172,10 +179,11 @@ export function AnatomyView3D(props: { slots?: SlotsFn; info?: InfoFn; showForma
     let fTick = 0;
     let formants: number[] = [];
     let epoch = -1;
-    const loop = (now: number) => {
-      const dt = Math.min(0.05, (now - last) / 1000);
+    const step = (now: number) => {
+      // never backwards: a hand-driven run can end ahead of the screen's clock
+      const dt = Math.max(0, Math.min(0.05, (now - last) / 1000));
       // the face's expression keeps real time (a held note lasts as long at a low frame rate)
-      const elapsed = Math.min(0.5, (now - last) / 1000);
+      const elapsed = Math.max(0, Math.min(0.5, (now - last) / 1000));
       last = now;
       if (maxDpr() !== dpr) fit();
       const st = useStore.getState();
@@ -249,11 +257,16 @@ export function AnatomyView3D(props: { slots?: SlotsFn; info?: InfoFn; showForma
         pet.draw(ctx, r.facing, crown.cmPx);
         glow.apply(canvas, ctx, dpr);
       }
+    };
+    const loop = (now: number) => {
+      if (!headDriver.manual) step(now);
       raf = requestAnimationFrame(loop);
     };
+    headDriver.steps.add(step);
     raf = requestAnimationFrame(loop);
     return () => {
       cancelAnimationFrame(raf);
+      headDriver.steps.delete(step);
       ro.disconnect();
       canvas.removeEventListener("dblclick", home);
       canvas.removeEventListener("pointermove", onHover);

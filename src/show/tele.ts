@@ -67,6 +67,11 @@ export class TeleTrack {
     return Math.min(this.frames - 1, Math.max(0, Number.isFinite(i) ? i : 0));
   }
 
+  /** the voice's output level (RMS) at time t (s) */
+  levelAt(t: number): number {
+    return this.data[this.indexAt(t) * this.len + 6];
+  }
+
   /** frame i as the worklet's telemetry message (arrays are views into the recording) */
   message(i: number, beatStep = -1): TelemetryMessage {
     const o0 = i * this.len;

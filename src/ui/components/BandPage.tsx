@@ -24,6 +24,7 @@ import { Clip, canRecord } from "../../song/record.ts";
 import { label, labelWidth } from "../render/vector.ts";
 import { V } from "../colors.ts";
 import type { BandPart, BandShow, BandSong } from "../../../tools/band.ts";
+import type { Role } from "../../../tools/midi-to-band.ts";
 
 /** a lyric line of the lead's, each word with the time it's sung */
 interface Caption {
@@ -70,8 +71,80 @@ async function fetchOk(url: string): Promise<Response> {
 
 const clock = (t: number) => Math.floor(t / 60) + ":" + String(Math.floor(t % 60)).padStart(2, "0");
 
+/**
+ * POST to a band route that takes a while: it answers a line of JSON for each step it takes, shown as
+ * they come, then its result (or the error it stopped at).
+ */
+async function postSteps<T>(url: string, body: BodyInit | undefined, onStep: (step: string) => void): Promise<T> {
+  const r = await fetch(url, { method: "POST", body });
+  if (!r.ok || !r.body) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? r.statusText);
+  const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let rest = "";
+  let result: (T & { error?: string }) | null = null;
+  for (let read = await reader.read(); !read.done; read = await reader.read()) {
+    const lines = (rest + read.value).split("\n");
+    rest = lines.pop() ?? "";
+    for (const line of lines.filter((l) => l.trim())) {
+      const data = JSON.parse(line) as { step?: string } & T & { error?: string };
+      if (data.step) onStep(data.step);
+      else result = data;
+    }
+  }
+  if (!result || result.error) throw new Error(result?.error ?? "the server stopped answering");
+  return result;
+}
+
+/** a long job's steps as they come: the ones done ticked, the one going with how long it's taken */
+function Steps(props: { steps: string[]; seconds: number }) {
+  return (
+    <ol className="band-steps" aria-live="polite">
+      {props.steps.map((step, i) => (
+        <li key={i} className={i < props.steps.length - 1 ? "done" : "now"}>
+          {step}
+          {i === props.steps.length - 1 && <span className="band-steps-time">{clock(props.seconds)}</span>}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/** seconds since the job began, counting while it goes on */
+function useSeconds(going: boolean): number {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    if (!going) return;
+    setSeconds(0);
+    const id = setInterval(() => setSeconds((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, [going]);
+  return seconds;
+}
+
+const ROLES: { value: Role; label: string }[] = [
+  { value: "lead", label: "Lead vocal" },
+  { value: "backing", label: "Backing vocal" },
+  { value: "instrument", label: "Instrument" },
+  { value: "off", label: "Left out" },
+];
+
+/** a part that sings like a voice (as keepEdits in tools/band.ts counts them): the song's singers sing these */
+const sungPart = (p: BandPart) => p.lyrics !== undefined || /^(lead vocal|backing vocal|harmony|voice)/i.test(p.name);
+
+/** what a part's track is: as the page set it, else as it was made (the lead, a voice, an instrument) */
+function roleOf(song: BandSong, p: BandPart): Role {
+  const set = p.track === undefined ? undefined : song.arrange?.[p.track]?.role;
+  return set ?? (/^lead vocal/i.test(p.name) ? "lead" : sungPart(p) ? "backing" : "instrument");
+}
+
+/** the MIDI files found for a song when it was made (found.json), best first */
+type Found = { name: string; url: string; site: string; summary?: string };
+
+const sizeOf = (bytes: number) => (bytes / 1e6).toFixed(1) + " MB";
+
 /** the song as Render last sent it, less the volumes (they change the mix at once) */
 const renderKey = (song: BandSong) => JSON.stringify(song, (k, v) => (k === "gain" ? undefined : v));
+/** what the song's tracks are said to be: when it changes, the song is made again from its file */
+const arrangeKey = (song: BandSong) => JSON.stringify(song.arrange ?? {});
 
 /** heads across the page */
 const pageColumns = (n: number) => (n <= 4 ? 2 : n <= 9 ? 3 : 4);
@@ -304,30 +377,24 @@ function download(href: string, name: string) {
 }
 
 /**
- * Make a song by name, or from a MIDI file found on bitmidi.com or opened from disk; or open a saved
- * one. In the top bar of a song, or (`home`) the middle of the page with the saved songs listed.
+ * The home page: name a song (and who sings it) and it's made, each step shown as it's taken; or
+ * choose its MIDI file yourself; or open a song made before.
  */
-function SongPicker(props: { current: string; disabled: boolean; home?: boolean }) {
+function MakeSong() {
   const [songs, setSongs] = useState<{ id: string; title: string }[]>([]);
   const [name, setName] = useState("");
-  /** a recording of the song the user has: with one, the song is made from it (voices only), not from MIDI */
-  const [record, setRecord] = useState<File | null>(null);
+  const [singers, setSingers] = useState<"auto" | "men" | "women">("auto");
+  /** record a Reels video as soon as the song is made */
+  const [thenRecord, setThenRecord] = useState(true);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<{ name: string; url: string }[]>([]);
   const [harmonies, setHarmonies] = useState<"0" | "1" | "2" | "3">("0");
   const [start, setStart] = useState(0);
   const [length, setLength] = useState(0);
-  const [status, setStatus] = useState<string | null>(null);
+  const [steps, setSteps] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [seconds, setSeconds] = useState(0);
-
-  // how long a song has been making, so a minute's wait shows it's still going
-  useEffect(() => {
-    if (!busy) return;
-    setSeconds(0);
-    const id = setInterval(() => setSeconds((n) => n + 1), 1000);
-    return () => clearInterval(id);
-  }, [busy]);
+  const seconds = useSeconds(busy);
 
   useEffect(() => {
     fetch("/band/songs")
@@ -336,120 +403,148 @@ function SongPicker(props: { current: string; disabled: boolean; home?: boolean 
       .catch(() => {});
   }, []);
 
-  /** POST a song-making request; on success the page opens the new song */
-  async function make(route: string, params: Record<string, string>, body?: File) {
+  /** make a song (by name, or from a MIDI file found or opened); done, the page opens it */
+  async function make(route: "make" | "import", params: Record<string, string>, body?: File) {
     setBusy(true);
-    setStatus(
-      route === "acappella"
-        ? "Measuring your recording (separating the voices, bass and drums; finding each word and note) and singing every part. A few minutes."
-        : "Finding the song's MIDI, making its parts and singing them. A whole song takes a minute or two.",
-    );
-    const q = new URLSearchParams({ ...params, harmonies, start: String(start), length: String(length) });
+    setError(null);
+    setSteps([]);
+    const q = new URLSearchParams({ ...params, singers, harmonies, start: String(start), length: String(length) });
     try {
-      const r = await fetch("/band/" + route + "?" + q, { method: "POST", body });
-      const answer = (await r.json()) as { id?: string; error?: string };
-      if (!r.ok || !answer.id) throw new Error(answer.error ?? r.statusText);
-      window.location.search = "?band=" + answer.id;
+      const made = await postSteps<{ id: string }>("/band/" + route + "?" + q, body, (step) => setSteps((s) => [...s, step]));
+      window.location.search = "?band=" + made.id + (thenRecord ? "&record=reels" : "");
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : String(e));
+      setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
     }
   }
 
   async function search(e: React.FormEvent) {
     e.preventDefault();
-    setStatus("Searching…");
+    setError(null);
     try {
       const r = await fetch("/band/search?q=" + encodeURIComponent(query));
       const found = (await r.json()) as { name: string; url: string }[] & { error?: string };
       if (!r.ok) throw new Error(found.error);
       setResults(found);
-      setStatus(found.length ? null : "No MIDI files found for that.");
+      if (!found.length) setError("No MIDI files found for that.");
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : String(e));
+      setError(e instanceof Error ? e.message : String(e));
     }
   }
 
-  const off = props.disabled || busy;
   return (
-    <section className={"band-picker" + (props.home ? " home" : "")}>
-      {props.home && <h1 className="band-ask">What song should the heads sing?</h1>}
+    <section className="band-picker home">
+      <h1 className="band-ask">What song should the heads sing?</h1>
       <form
         className="band-search band-make"
         onSubmit={(e) => {
           e.preventDefault();
-          if (record) make("acappella", { title: name, name: record.name }, record);
-          else make("make", { q: name });
+          make("make", { q: name });
         }}
       >
-        <input type="text" aria-label="Song to make" placeholder="A song's name, like Paperback Writer" value={name} onChange={(e) => setName(e.target.value)} disabled={off} autoFocus={props.home} />
-        <button className="primary" disabled={off || !name.trim()}>
-          {busy ? "Making " + clock(seconds) : "Make"}
+        <input type="text" aria-label="Song to make" placeholder="A song, or a song by its artist: What a Fool Believes by the Doobie Brothers" value={name} onChange={(e) => setName(e.target.value)} disabled={busy} autoFocus />
+        <button className="primary" disabled={busy || !name.trim()}>
+          Make
         </button>
       </form>
-      <label className="band-file">
-        Recording of the song you have (optional: every part is then taken from it, voices only)
-        <input type="file" accept="audio/*,.mp3,.m4a,.wav,.aif,.aiff,.flac" disabled={off} onChange={(e) => setRecord(e.target.files?.[0] ?? null)} />
-      </label>
-      <div className="band-song band-options">
-        <label>
-          Added harmonies
-          <Menu label="Added harmony voices" value={harmonies} options={(["0", "1", "2", "3"] as const).map((n) => ({ value: n, label: n }))} onChange={setHarmonies} />
-        </label>
-        <label>
-          Start (s)
-          <input type="number" min={0} value={start} onChange={(e) => setStart(Number(e.target.value))} disabled={off} />
-        </label>
-        <label>
-          Length (s)
-          <input type="number" min={0} value={length} title="0 is the whole song" onChange={(e) => setLength(Number(e.target.value))} disabled={off} />
-        </label>
-        <details className="band-more">
-          <summary>Choose the MIDI file</summary>
-          <div className="band-more-panel">
-            <form className="band-search" onSubmit={search}>
-              <input type="text" aria-label="Search for a song's MIDI file" placeholder="Search bitmidi.com" value={query} onChange={(e) => setQuery(e.target.value)} disabled={off} />
-              <button className="primary" disabled={off || !query.trim()}>
-                Search
-              </button>
-            </form>
-            {results.length > 0 && (
-              <ul className="band-results">
-                {results.map((m) => (
-                  <li key={m.url}>
-                    <button disabled={off} onClick={() => make("import", { title: m.name, url: m.url })}>
-                      {m.name}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-            <label className="band-file">
-              Open a MIDI file
-              <input type="file" accept=".mid,.midi,.kar" disabled={off} onChange={(e) => e.target.files?.[0] && make("import", { title: e.target.files[0].name }, e.target.files[0])} />
-            </label>
-          </div>
-        </details>
-        {!props.home && songs.length > 0 && (
-          <Menu
-            label="Saved songs"
-            value={props.current}
-            options={songs.some((x) => x.id === props.current) ? songs.map((x) => ({ value: x.id, label: x.title })) : [{ value: props.current, label: props.current }, ...songs.map((x) => ({ value: x.id, label: x.title }))]}
-            onChange={(id) => (window.location.search = "?band=" + id)}
-          />
-        )}
+      <div className="band-choice" role="group" aria-label="Singers">
+        <span>Singers</span>
+        {(["auto", "men", "women"] as const).map((s) => (
+          <Chip key={s} on={singers === s} disabled={busy} onClick={() => setSingers(s)}>
+            {s === "auto" ? "By range" : s === "men" ? "Men" : "Women"}
+          </Chip>
+        ))}
       </div>
-      {status && <p className="band-hint">{status}</p>}
-      {props.home && songs.length > 0 && (
-        <ul className="band-saved">
-          {songs.map((x) => (
-            <li key={x.id}>
-              <a href={"?band=" + x.id}>{x.title}</a>
-            </li>
-          ))}
-        </ul>
+      <div className="band-choice" role="group" aria-label="Video">
+        <span>Video</span>
+        <Chip on={thenRecord} disabled={busy} onClick={() => setThenRecord(!thenRecord)}>
+          Then record a Reels video
+        </Chip>
+      </div>
+      {busy && <Steps steps={steps.length ? steps : ["Starting"]} seconds={seconds} />}
+      {error && <p className="band-error">{error}</p>}
+      <details className="band-options">
+        <summary>More options</summary>
+        <div className="band-song">
+          <label>
+            Start (s)
+            <input type="number" min={0} value={start} onChange={(e) => setStart(Number(e.target.value))} disabled={busy} />
+          </label>
+          <label>
+            Length (s)
+            <input type="number" min={0} value={length} title="0 is the whole song" onChange={(e) => setLength(Number(e.target.value))} disabled={busy} />
+          </label>
+          <label>
+            Added harmonies
+            <Menu label="Added harmony voices" value={harmonies} options={(["0", "1", "2", "3"] as const).map((n) => ({ value: n, label: n }))} onChange={setHarmonies} />
+          </label>
+        </div>
+        <p className="band-hint">Added harmonies are made up against the melody, on the lines the song repeats. With none, only the voices in the MIDI file sing.</p>
+        <form className="band-search" onSubmit={search}>
+          <input type="text" aria-label="Search for a song's MIDI file" placeholder="Choose the MIDI file yourself: search bitmidi.com" value={query} onChange={(e) => setQuery(e.target.value)} disabled={busy} />
+          <button className="primary" disabled={busy || !query.trim()}>
+            Search
+          </button>
+        </form>
+        {results.length > 0 && (
+          <ul className="band-results">
+            {results.map((m) => (
+              <li key={m.url}>
+                <button disabled={busy} onClick={() => make("import", { title: m.name, url: m.url })}>
+                  {m.name}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <label className="band-file">
+          Or open a MIDI file
+          <input type="file" accept=".mid,.midi,.kar" disabled={busy} onChange={(e) => e.target.files?.[0] && make("import", { title: e.target.files[0].name }, e.target.files[0])} />
+        </label>
+      </details>
+      {songs.length > 0 && (
+        <>
+          <h2 className="band-heading">Made before</h2>
+          <ul className="band-saved">
+            {songs.map((x) => (
+              <li key={x.id}>
+                <a href={"?band=" + x.id}>{x.title}</a>
+              </li>
+            ))}
+          </ul>
+        </>
       )}
     </section>
+  );
+}
+
+/** a song's top bar: home, the song's title, and the other songs made */
+function SongMenu(props: { current: string; title: string; disabled: boolean }) {
+  const [songs, setSongs] = useState<{ id: string; title: string }[]>([]);
+  useEffect(() => {
+    fetch("/band/songs")
+      .then((r) => r.json())
+      .then(setSongs)
+      .catch(() => {});
+  }, []);
+  return (
+    <header className="duet-top band-top">
+      <a className="wordmark" href="?band=">
+        Chimera
+      </a>
+      <span className="duet-title">{props.title}</span>
+      {songs.length > 0 && (
+        <Menu
+          label="Songs made"
+          value={props.current}
+          options={songs.some((x) => x.id === props.current) ? songs.map((x) => ({ value: x.id, label: x.title })) : [{ value: props.current, label: props.current }, ...songs.map((x) => ({ value: x.id, label: x.title }))]}
+          onChange={(id) => !props.disabled && (window.location.search = "?band=" + id)}
+        />
+      )}
+      <a className={"band-new" + (props.disabled ? " off" : "")} href="?band=">
+        New song
+      </a>
+    </header>
   );
 }
 
@@ -460,11 +555,12 @@ export function BandPage(props: { id: string }) {
         <header className="duet-top">
           <span className="wordmark">Chimera</span>
         </header>
-        <SongPicker current="" disabled={false} home />
+        <MakeSong />
       </div>
     );
   return <BandSongPage id={props.id} />;
 }
+
 
 /** a song's page: its heads, its parts to edit, and the clip recorder */
 function BandSongPage(props: { id: string }) {
@@ -476,7 +572,10 @@ function BandSongPage(props: { id: string }) {
   const [mute, setMute] = useState<boolean[]>([]);
   const [solo, setSolo] = useState<boolean[]>([]);
   const [busy, setBusy] = useState(false);
-  const [format, setFormat] = useState<Format>("reels");
+  // opened to record at once (?record=reels, as the home page does after making the song): in that format
+  const recordNow = new URLSearchParams(window.location.search).get("record");
+  const [format, setFormat] = useState<Format>(recordNow && recordNow in FORMATS ? (recordNow as Format) : "reels");
+  const recordStarted = useRef(false);
   const [recording, setRecording] = useState<ClipLayout | null>(null);
   const [video, setVideo] = useState<string | null>(null);
   /** how far a clip made frame by frame has got (0–1), while it's being made */
@@ -486,6 +585,14 @@ function BandSongPage(props: { id: string }) {
   /** the A/B of the record and the heads, once made */
   const [comparison, setComparison] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** the MIDI files found for the song when it was made, to make it from another */
+  const [found, setFound] = useState<Found[]>([]);
+  /** what the song's tracks were said to be when it was last made */
+  const [arranged, setArranged] = useState("");
+  /** the steps of a job making the song again, while it runs */
+  const [steps, setSteps] = useState<string[] | null>(null);
+  const seconds = useSeconds(steps !== null);
+  const [videoList, setVideoList] = useState<{ name: string; url: string; bytes: number }[]>([]);
   const [, setTick] = useState(0);
   const headsRef = useRef<HTMLElement>(null);
   /** the mix after a limiter (many voices peaking together would clip): the speakers and clips hear this */
@@ -516,6 +623,12 @@ function BandSongPage(props: { id: string }) {
       if (!live) return;
       setSong(s);
       setRendered(renderKey(s));
+      setArranged(arrangeKey(s));
+      fetch(base + "found.json", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : []))
+        .then((f: Found[]) => live && setFound(f))
+        .catch(() => {});
+      listVideos();
       const l = await loadShow(base, transport, s);
       if (live) setLoaded(l);
     })().catch((e: unknown) => live && setError(e instanceof Error ? e.message : String(e)));
@@ -543,6 +656,15 @@ function BandSongPage(props: { id: string }) {
     gains.forEach((g, i) => transport?.setGain(i, g));
   }, [transport, loaded, gains.join(",")]);
 
+  // opened to record at once: the video is made once the heads have drawn, and the address forgets
+  // it (a reload doesn't make another)
+  useEffect(() => {
+    if (!recordNow || !loaded || recordStarted.current) return;
+    recordStarted.current = true;
+    window.history.replaceState(null, "", "?band=" + props.id);
+    setTimeout(record, 1500);
+  }, [loaded]);
+
   const editPart = (i: number, change: Partial<BandPart>) => song && setSong({ ...song, parts: song.parts.map((p, k) => (k === i ? { ...p, ...change } : p)) });
   const flip = (list: boolean[], set: (l: boolean[]) => void, i: number) => set(parts.map((_, k) => (k === i ? !list[k] : !!list[k])));
 
@@ -559,10 +681,7 @@ function BandSongPage(props: { id: string }) {
       const r = await fetch("/band/align?id=" + encodeURIComponent(props.id) + "&name=" + encodeURIComponent(file.name), { method: "POST", body: file });
       const answer = (await r.json()) as { error?: string };
       if (!r.ok) throw new Error(answer.error ?? r.statusText);
-      const s = (await (await fetchOk(base + "song.json")).json()) as BandSong;
-      setSong(s);
-      setRendered(renderKey(s));
-      setLoaded(await loadShow(base, transport, s));
+      await reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -586,6 +705,58 @@ function BandSongPage(props: { id: string }) {
       setBusy(false);
     }
   }
+
+  /** the song as the page has it now, read again, and its heads loaded on the tracks just sung */
+  async function reload() {
+    if (!transport) return;
+    const s = (await (await fetchOk(base + "song.json")).json()) as BandSong;
+    setSong(s);
+    setRendered(renderKey(s));
+    setArranged(arrangeKey(s));
+    setLoaded(await loadShow(base, transport, s));
+  }
+
+  /** a job that makes the song again (another file, or its tracks set anew), each step shown as it goes */
+  async function remake(url: string, body?: BodyInit) {
+    setBusy(true);
+    setError(null);
+    setSteps([]);
+    try {
+      await postSteps(url, body, (step) => setSteps((s) => [...(s ?? []), step]));
+      await reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSteps(null);
+      setBusy(false);
+    }
+  }
+
+  /** what a part's track is, or how many octaves it moves, as the page says (kept in song.arrange) */
+  function setTrack(p: BandPart, change: { role?: Role; octave?: number }) {
+    if (!song || p.track === undefined) return;
+    const was = song.arrange?.[p.track] ?? {};
+    setSong({ ...song, arrange: { ...song.arrange, [p.track]: { ...was, ...change, name: p.name } } });
+  }
+  const octaveOf = (p: BandPart) => (p.track === undefined ? 0 : (song?.arrange?.[p.track]?.octave ?? 0));
+
+  /** men or women sing every part that sings like a voice */
+  function setSingers(who: "men" | "women") {
+    if (!song) return;
+    setSong({ ...song, singers: who, parts: song.parts.map((p) => (sungPart(p) ? { ...p, body: who === "men" ? "male" : "female" } : p)) });
+  }
+
+  /** tracks changed: the song made again from its file; else only what's sung: sung again */
+  function update() {
+    if (arrangeChanged) remake("/band/rearrange?id=" + encodeURIComponent(props.id), JSON.stringify(song));
+    else render();
+  }
+
+  async function listVideos() {
+    const r = await fetch("/band/videos?id=" + encodeURIComponent(props.id)).catch(() => null);
+    if (r?.ok) setVideoList(await r.json());
+  }
+
 
   async function render() {
     if (!song || !transport) return;
@@ -662,6 +833,7 @@ function BandSongPage(props: { id: string }) {
         throw new Error("the clip couldn't be remade for Instagram, so it's saved as the browser recorded it: " + (answer.error ?? ""));
       }
       setVideo(answer.url);
+      listVideos();
       download(answer.url, name + ".mp4");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -730,6 +902,7 @@ function BandSongPage(props: { id: string }) {
       const answer = (await r.json().catch(() => ({ error: r.statusText }))) as { url?: string; error?: string };
       if (!r.ok || !answer.url) throw new Error("the video couldn't be made: " + (answer.error ?? ""));
       setVideo(answer.url);
+      listVideos();
       download(answer.url, name + ".mp4");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -745,6 +918,10 @@ function BandSongPage(props: { id: string }) {
 
   const st = transport?.state ?? { playing: false, time: 0, duration: 0, epoch: 0 };
   const dirty = !!song && renderKey(song) !== rendered;
+  const arrangeChanged = !!song && arrangeKey(song) !== arranged;
+  // the file it's made from, among those found (-1: one opened or chosen by hand)
+  const foundIndex = found.findIndex((f) => !!song?.source?.startsWith(f.name));
+  const leftOut = Object.entries(song?.arrange ?? {}).filter(([, a]) => a.role === "off");
   const showFile: ShowFile | null = loaded && { title: loaded.show.title, audio: "", bpm: loaded.show.bpm, downbeat: loaded.show.downbeat, voices: [] };
   const heads = loaded?.voices.length ?? parts.length;
   // recording, every head is drawn at the size of a clip's box (at the heads' pixel ratio), however
@@ -759,13 +936,7 @@ function BandSongPage(props: { id: string }) {
     : { gridTemplateColumns: "repeat(" + pageColumns(heads) + ", minmax(0, 1fr))" };
   return (
     <div className={"band" + (recording ? " recording" : "")}>
-      <header className="duet-top band-top">
-        <a className="wordmark" href="?band=">
-          Chimera
-        </a>
-        <span className="duet-title">{song?.title ?? "Loading…"}</span>
-        <SongPicker current={props.id} disabled={busy || !!recording} />
-      </header>
+      <SongMenu current={props.id} title={song?.title ?? "Loading…"} disabled={busy || !!recording} />
       <div className="band-main">
         <main ref={headsRef} className="band-heads" style={headsStyle}>
           {loaded && transport && showFile ? (
@@ -778,45 +949,49 @@ function BandSongPage(props: { id: string }) {
             <p className="duet-msg">{error ? "This band could not load: " + error : "Loading the song…"}</p>
           )}
         </main>
-        <aside className="band-edit" aria-label="Songs and parts">
+        <aside className="band-edit" aria-label="Arrangement and parts">
           {song && (
             <>
-              {song.source && <p className="band-hint">Made from {song.source}</p>}
-              <label className="band-file">
-                Match a recording of the song you have (times the lead's words and pitch from it)
-                <input type="file" accept="audio/*,.mp3,.m4a,.wav,.aif,.aiff,.flac" disabled={busy || !!recording} onChange={(e) => e.target.files?.[0] && matchRecording(e.target.files[0])} />
-              </label>
-              {notice && <p className="band-hint">{notice}</p>}
-              {song.source?.includes("recording") && (
-                <div className="band-song">
-                  <button className="primary" disabled={busy || !!recording} onClick={compareWithRecord}>
-                    Compare with the record
-                  </button>
-                  {comparison && <audio controls autoPlay src={comparison} aria-label="The record, then the heads" />}
+              {steps && <Steps steps={steps.length ? steps : ["Starting"]} seconds={seconds} />}
+              {error && loaded && <p className="band-error">{error}</p>}
+              <section className="band-box">
+                <h2 className="band-heading">Arrangement</h2>
+                {song.source && <p className="band-hint">Made from {song.source}</p>}
+                {found.length > 1 && (
+                  <label className="band-field">
+                    MIDI file
+                    <Menu
+                      label="MIDI file"
+                      value={String(foundIndex)}
+                      options={[
+                        ...(foundIndex < 0 ? [{ value: "-1", label: "Another file found for it…" }] : []),
+                        ...found.map((f, i) => ({ value: String(i), label: f.name + (f.summary ? " · " + f.summary : "") })),
+                      ]}
+                      onChange={(i) => Number(i) >= 0 && Number(i) !== foundIndex && remake("/band/use-file?id=" + encodeURIComponent(props.id) + "&index=" + i)}
+                    />
+                  </label>
+                )}
+                <div className="band-choice" role="group" aria-label="Singers">
+                  <span>Singers</span>
+                  <Chip on={song.singers === "men"} disabled={busy || !!recording} onClick={() => setSingers("men")}>
+                    Men
+                  </Chip>
+                  <Chip on={song.singers === "women"} disabled={busy || !!recording} onClick={() => setSingers("women")}>
+                    Women
+                  </Chip>
                 </div>
-              )}
-              {song.warnings?.map((w) => (
-                <p key={w} className="band-error">
-                  {w}
-                </p>
-              ))}
-              <div className="band-song">
-                <label>
-                  Tempo
-                  <input type="number" min={40} max={240} value={song.bpm} onChange={(e) => setSong({ ...song, bpm: Number(e.target.value) })} />
-                </label>
-                <label>
-                  Transpose
-                  <input type="number" min={-12} max={12} value={song.transpose ?? 0} onChange={(e) => setSong({ ...song, transpose: Number(e.target.value) })} />
-                </label>
-                <button className="primary" disabled={busy || !!recording} onClick={render}>
-                  {busy ? "Working…" : dirty ? "Render changes" : "Render"}
+                {song.warnings?.map((w) => (
+                  <p key={w} className="band-error">
+                    {w}
+                  </p>
+                ))}
+              </section>
+              <div className="band-update">
+                <span className="band-hint">{arrangeChanged ? "Parts changed: the song is made again from its MIDI file." : dirty ? "Changes not sung yet." : "Set what each track is, its voice and level."}</span>
+                <button className="primary" disabled={busy || !!recording} onClick={update}>
+                  {busy ? "Working…" : arrangeChanged ? "Remake and sing" : dirty ? "Sing changes" : "Sing again"}
                 </button>
               </div>
-              {error && loaded && <p className="band-error">{error}</p>}
-              <p className="band-hint">
-                Notes are pitch:beats (G3:1, Bb3:.5) and r:beats rests, one lyric syllable per note. Beats are four steps a beat: B kick, Pf snare, t hat, tss open hat, K rim, kch crash, . rest.
-              </p>
               {song.parts.map((p, i) => (
                 <section key={i} className={"band-part" + (silent[i] ? " silent" : "")}>
                   <div className="band-part-top">
@@ -829,33 +1004,108 @@ function BandSongPage(props: { id: string }) {
                       S
                     </Chip>
                   </div>
-                  <input
-                    type="range"
-                    aria-label={p.name + " volume"}
-                    min={0}
-                    max={4}
-                    step={0.05}
-                    value={p.gain ?? 1}
-                    onChange={(e) => editPart(i, { gain: Number(e.target.value) })}
-                    style={{ "--pos": ((p.gain ?? 1) / 4) * 100 + "%" } as React.CSSProperties}
-                  />
-                  {p.beat !== undefined ? (
-                    <textarea aria-label={p.name + " beat"} rows={6} spellCheck={false} value={p.beat} onChange={(e) => editPart(i, { beat: e.target.value })} />
-                  ) : (
-                    <>
-                      <textarea aria-label={p.name + " notes"} rows={5} spellCheck={false} value={p.notes ?? ""} onChange={(e) => editPart(i, { notes: e.target.value })} />
-                      {p.scat !== undefined ? (
-                        <label className="band-scat">
-                          Every note sings
-                          <input type="text" value={p.scat} onChange={(e) => editPart(i, { scat: e.target.value })} />
-                        </label>
-                      ) : (
-                        <textarea aria-label={p.name + " lyrics"} rows={4} value={p.lyrics ?? ""} onChange={(e) => editPart(i, { lyrics: e.target.value })} />
-                      )}
+                  <div className="band-part-row">
+                    {p.track !== undefined && (
+                      <>
+                        <Menu label={p.name + " is"} value={roleOf(song, p)} options={ROLES} onChange={(role) => setTrack(p, { role })} />
+                        <span className="band-octave" role="group" aria-label={p.name + " octave"}>
+                          <Chip toggle={false} title="An octave down" onClick={() => setTrack(p, { octave: octaveOf(p) - 1 })}>
+                            −
+                          </Chip>
+                          <span>{octaveOf(p) ? (octaveOf(p) > 0 ? "+" : "−") + Math.abs(octaveOf(p)) + " oct" : "Octave"}</span>
+                          <Chip toggle={false} title="An octave up" onClick={() => setTrack(p, { octave: octaveOf(p) + 1 })}>
+                            +
+                          </Chip>
+                        </span>
+                      </>
+                    )}
+                    <input
+                      type="range"
+                      aria-label={p.name + " volume"}
+                      min={0}
+                      max={4}
+                      step={0.05}
+                      value={p.gain ?? 1}
+                      onChange={(e) => editPart(i, { gain: Number(e.target.value) })}
+                      style={{ "--pos": ((p.gain ?? 1) / 4) * 100 + "%" } as React.CSSProperties}
+                    />
+                  </div>
+                  <details className="band-notes">
+                    <summary>{p.beat !== undefined ? "Beat" : "Notes and words"}</summary>
+                    {p.beat !== undefined ? (
+                      <textarea aria-label={p.name + " beat"} rows={6} spellCheck={false} value={p.beat} onChange={(e) => editPart(i, { beat: e.target.value })} />
+                    ) : (
+                      <>
+                        <textarea aria-label={p.name + " notes"} rows={5} spellCheck={false} value={p.notes ?? ""} onChange={(e) => editPart(i, { notes: e.target.value })} />
+                        {p.scat !== undefined ? (
+                          <label className="band-scat">
+                            Every note sings
+                            <input type="text" value={p.scat} onChange={(e) => editPart(i, { scat: e.target.value })} />
+                          </label>
+                        ) : (
+                          <textarea aria-label={p.name + " lyrics"} rows={4} value={p.lyrics ?? ""} onChange={(e) => editPart(i, { lyrics: e.target.value })} />
+                        )}
                     </>
-                  )}
+                    )}
+                  </details>
                 </section>
               ))}
+              {leftOut.length > 0 && (
+                <section className="band-box">
+                  <h2 className="band-heading">Left out</h2>
+                  {leftOut.map(([track, a]) => (
+                    <div key={track} className="band-part-row">
+                      <span className="band-hint">{a.name ?? "Track " + track}</span>
+                      <button disabled={busy || !!recording} onClick={() => song && setSong({ ...song, arrange: { ...song.arrange, [track]: { ...a, role: undefined } } })}>
+                        Bring back
+                      </button>
+                    </div>
+                  ))}
+                </section>
+              )}
+              <details className="band-box band-more-settings">
+                <summary>Song settings</summary>
+                <div className="band-song">
+                  <label>
+                    Tempo
+                    <input type="number" min={40} max={240} value={song.bpm} onChange={(e) => setSong({ ...song, bpm: Number(e.target.value) })} />
+                  </label>
+                  <label>
+                    Transpose
+                    <input type="number" min={-12} max={12} value={song.transpose ?? 0} onChange={(e) => setSong({ ...song, transpose: Number(e.target.value) })} />
+                  </label>
+                </div>
+                <p className="band-hint">
+                  Notes are pitch:beats (G3:1, Bb3:.5) and r:beats rests, one lyric syllable per note. Beats are four steps a beat: B kick, Pf snare, t hat, tss open hat, K rim, kch crash, . rest.
+                </p>
+                <label className="band-file">
+                  Time the lead to a recording of the song you have (its words and pitch measured from it)
+                  <input type="file" accept="audio/*,.mp3,.m4a,.wav,.aif,.aiff,.flac" disabled={busy || !!recording} onChange={(e) => e.target.files?.[0] && matchRecording(e.target.files[0])} />
+                </label>
+                {notice && <p className="band-hint">{notice}</p>}
+                {song.source?.includes("recording") && (
+                  <div className="band-song">
+                    <button className="primary" disabled={busy || !!recording} onClick={compareWithRecord}>
+                      Compare with the record
+                    </button>
+                    {comparison && <audio controls autoPlay src={comparison} aria-label="The record, then the heads" />}
+                  </div>
+                )}
+              </details>
+              {videoList.length > 0 && (
+                <section className="band-box">
+                  <h2 className="band-heading">Videos</h2>
+                  {videoList.map((v) => (
+                    <div key={v.name} className="band-part-row">
+                      <a className="band-video" href={v.url} download>
+                        {v.name}
+                      </a>
+                      <span className="band-hint">{sizeOf(v.bytes)}</span>
+                      <button onClick={() => fetch("/band/reveal?id=" + encodeURIComponent(props.id) + "&name=" + encodeURIComponent(v.name), { method: "POST" })}>Show in Finder</button>
+                    </div>
+                  ))}
+                </section>
+              )}
             </>
           )}
         </aside>

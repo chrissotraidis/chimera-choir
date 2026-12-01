@@ -2939,34 +2939,7 @@ input[type="range"]::-moz-range-thumb {
   text-transform: none;
 }
 
-.band-more summary {
-  cursor: pointer;
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-}
-
-.band-more {
-  position: relative;
-  align-self: end;
-  padding-bottom: 6px;
-}
-
-.band-more-panel {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  z-index: 5;
-  display: grid;
-  gap: 8px;
-  width: 380px;
-  padding: 10px;
-  background: #000;
-  border: 1px solid var(--line-strong);
-}
-
-/* the song box in a song's top bar */
+/* a song's top bar: home, its title, the songs made, a new one */
 .band-top {
   flex-wrap: wrap;
   align-items: center;
@@ -2976,23 +2949,167 @@ input[type="range"]::-moz-range-thumb {
   text-decoration: none;
 }
 
-.band-top .band-picker {
-  display: flex;
-  flex: 1 1 560px;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: 8px 14px;
+.band-top .menu {
   margin-left: auto;
-  padding: 0;
-  border: none;
 }
 
-.band-top .band-make {
-  flex: 1 1 300px;
+.band-new {
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-decoration: none;
+  text-transform: uppercase;
 }
 
-.band-top .band-hint {
-  flex-basis: 100%;
+.band-new:hover {
+  border-color: var(--text);
+}
+
+.band-new.off {
+  pointer-events: none;
+  opacity: 0.4;
+}
+
+/* headings, boxes and rows of the side panel and the home page */
+.band-heading,
+.band-options summary,
+.band-notes summary,
+.band-more-settings summary {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.band-options summary,
+.band-notes summary,
+.band-more-settings summary {
+  cursor: pointer;
+}
+
+.band-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line-strong);
+}
+
+.band-options[open],
+.band-more-settings[open] {
+  display: grid;
+  gap: 10px;
+}
+
+.band-field {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.band-field .menu select {
+  width: 100%;
+  text-transform: none;
+}
+
+.band-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.band-choice > span {
+  margin-right: 6px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+/* the side panel's button that sings (or makes again) what's been changed, kept in view */
+.band-update {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  background: #000;
+}
+
+.band-update button {
+  flex: none;
+  margin-left: auto;
+}
+
+.band-part-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.band-part-row input[type="range"] {
+  flex: 1 1 80px;
+  min-width: 60px;
+}
+
+.band-part-row button {
+  margin-left: auto;
+}
+
+.band-octave {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--label-quiet);
+}
+
+.band-notes[open] {
+  display: grid;
+  gap: 6px;
+}
+
+/* a long job's steps: the ones done dim and ticked, the one going bright, with its time */
+.band-steps {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 10px 12px;
+  list-style: none;
+  border: 1px solid var(--line-strong);
+  font-size: 13px;
+}
+
+.band-steps li.done {
+  color: var(--label-quiet);
+}
+
+.band-steps li.done::before {
+  content: "✓ ";
+  color: var(--green);
+}
+
+.band-steps li.now {
+  color: var(--text);
+}
+
+.band-steps li.now::before {
+  content: "› ";
+}
+
+.band-steps-time {
+  margin-left: 8px;
+  color: var(--label-quiet);
 }
 
 /* the home page: the song box in the middle, the saved songs under it */

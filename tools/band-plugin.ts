@@ -5,11 +5,18 @@
  *   GET  /band/songs                  the songs in public/shows: [{ id, title }]
  *   GET  /band/search?q=…             MIDI files on bitmidi.com: [{ name, url }]
  *   POST /band/render?id=…            body: the song; saves it, sings it, answers the show
- *   POST /band/import?title=…&start=…&length=…&harmonies=…[&url=…]
- *                                     body: a MIDI file (or fetched from url); answers { id, warnings }
- *   POST /band/make?q=…&start=…&length=…&harmonies=…
- *                                     finds the song's MIDI files on bitmidi.com and midis101.com,
- *                                     imports the best
+ *   POST /band/import?title=…&start=…&length=…&harmonies=…&singers=…[&url=…]
+ *                                     body: a MIDI file (or fetched from url); answers its steps, then
+ *                                     { id, warnings } (a line of JSON each: see steps below)
+ *   POST /band/make?q=…&start=…&length=…&harmonies=…&singers=…
+ *                                     q: "a song" or "a song by its artist"; finds the song's MIDI
+ *                                     files on bitmidi.com and midis101.com, imports the best, keeps
+ *                                     the rest in found.json; answers its steps, then { id, warnings }
+ *   POST /band/use-file?id=…&index=…  the song made again from found.json's file at index; steps
+ *   POST /band/rearrange?id=…         body: the song, its tracks set (arrange): made again from its
+ *                                     file and sung; steps
+ *   GET  /band/videos?id=…            the song's videos, newest first: [{ name, url, bytes }]
+ *   POST /band/reveal?id=…&name=…     shows one of them in the Finder
  *   POST /band/video?id=…&name=…&fps=…&frames=…&gains=…
  *                                     body: a clip made frame by frame (H.264, no sound): the parts'
  *                                     tracks are mixed under it at `gains`; answers { url } of it made
@@ -107,15 +114,19 @@ async function newId(title: string): Promise<string> {
   return id;
 }
 
+/** what a long job is doing now, for the page to show while it waits */
+type Say = (step: string) => void;
+
 /** A song from MIDI bytes (and another file's lyrics, if it has none): a new folder, its parts made and sung. */
-async function importBytes(bytes: Buffer, title: string, q: URLSearchParams, source?: string, lyrics?: Buffer): Promise<{ id: string; warnings: string[] }> {
+async function importBytes(bytes: Buffer, title: string, q: URLSearchParams, say: Say, source?: string, lyrics?: Buffer): Promise<{ id: string; warnings: string[] }> {
   if (bytes.subarray(0, 4).toString("latin1") !== "MThd") throw new Error("that isn't a MIDI file");
   const id = await newId(title);
   await mkdir(join(SHOWS, id), { recursive: true });
   await writeFile(join(SHOWS, id, "source.mid"), bytes);
   if (lyrics) await writeFile(join(SHOWS, id, "lyrics.mid"), lyrics);
+  say("Making the parts and fitting the words");
   // a song without lyrics in its files looks them up by what was asked for (or the file's title)
-  const options = ["--title", title, "--start", q.get("start") || "0", "--length", q.get("length") || "0", "--harmonies", q.get("harmonies") || "0", "--lyrics-search", q.get("q") || title];
+  const options = ["--title", title, "--start", q.get("start") || "0", "--length", q.get("length") || "0", "--harmonies", q.get("harmonies") || "0", "--lyrics-search", q.get("lyrics") || q.get("q") || title, "--singers", q.get("singers") || "auto"];
   let imported = (await band(["import", id, ...options, ...(source ? ["--source", source] : [])])) as { id: string; warnings: string[]; borrowed?: number };
   // lyrics that mostly didn't land on this file's melody (often another song of the same name): the
   // file is sung without them
@@ -125,44 +136,61 @@ async function importBytes(bytes: Buffer, title: string, q: URLSearchParams, sou
     imported = (await band(["import", id, ...options, "--source", (source ?? "").replace(/, with the lyrics of .*$/, "")])) as typeof imported;
     imported.warnings.push("The lyrics of " + (lender || "the karaoke file") + " didn't match this melody, so the voices sing without words.");
   }
+  return { id, warnings: [...imported.warnings, ...(await sing(id, say))] };
+}
+
+/** A song's parts sung; a part that won't sing is reported, and the song still opens to fix it. */
+async function sing(id: string, say: Say): Promise<string[]> {
+  const song = JSON.parse(await readFile(join(SHOWS, id, "song.json"), "utf8")) as { parts: unknown[] };
+  say("Singing " + song.parts.length + " parts");
   try {
     await band(["render", id]);
-    return imported;
+    return [];
   } catch (e) {
-    // a part that wouldn't sing: the song still opens, to fix that part
-    return { id, warnings: [...imported.warnings, e instanceof Error ? e.message : String(e)] };
+    return [e instanceof Error ? e.message : String(e)];
   }
 }
 
-async function importSong(req: IncomingMessage, q: URLSearchParams): Promise<unknown> {
+async function importSong(req: IncomingMessage, q: URLSearchParams, say: Say): Promise<unknown> {
   const url = q.get("url");
   if (url && !/^https?:\/\//.test(url)) throw new Error("a MIDI link must start with http:// or https://");
+  say(url ? "Fetching the MIDI file" : "Reading the MIDI file");
   const r = url ? await fetch(url) : null;
   if (r && !r.ok) throw new Error(url + ": " + r.status);
   const bytes = r ? Buffer.from(await r.arrayBuffer()) : await body(req);
-  return importBytes(bytes, (q.get("title") || "Song").replace(/\.(mid|midi|kar)$/i, ""), q, url ?? undefined);
+  return importBytes(bytes, (q.get("title") || "Song").replace(/\.(mid|midi|kar)$/i, ""), q, say, url ?? undefined);
+}
+
+/** a MIDI file found for a song: where it is, and how good it is to sing (bitmidi's pick) */
+type Found = { name: string; url: string; referer?: string; site: string; summary?: string; arrangement?: number };
+
+function fetchMidi(m: Found): Promise<Response | null> {
+  return fetch(m.url, { headers: { "User-Agent": BROWSER, ...(m.referer ? { Referer: m.referer } : {}) } }).catch(() => null);
 }
 
 /**
- * The song asked for by name: of the first ten MIDI files found for it, the best arrangement (its
- * voice tracks count most) made into a band, with the lyrics of the best file that has them if it
- * has none.
+ * The song asked for by name ("Elenore", or "Elenore by the Turtles": the artist helps find the
+ * words): of the MIDI files found for it, the best arrangement (its voice tracks count most) made
+ * into a band, with the lyrics of the best file that has them if it has none. The files found are
+ * kept in the song's found.json, best first, to try another from its page.
  */
-async function makeSong(q: URLSearchParams): Promise<unknown> {
-  const name = (q.get("q") ?? "").trim();
+async function makeSong(q: URLSearchParams, say: Say): Promise<unknown> {
+  const [name, artist] = (q.get("q") ?? "").split(/\s+by\s+/i).map((s) => s.trim());
   if (!name) throw new Error("name a song");
+  say("Looking for MIDI files of " + JSON.stringify(name) + " on bitmidi.com and midis101.com");
   // the files named for the song on both sites (the others the searches turn up are other songs)
   const [bitmidi, midis101] = await Promise.all([search(name).catch(() => []), searchMidis101(name)]);
-  const found: { name: string; url: string; referer?: string; site: string }[] = [
+  const found: Found[] = [
     ...bitmidi.filter((m) => namesSong(m.name, name)).slice(0, 10).map((m) => ({ ...m, site: "bitmidi.com" })),
     ...midis101.filter((m) => namesSong(m.name, name)).slice(0, 6).map((m) => ({ ...m, site: "midis101.com" })),
   ];
   if (!found.length) throw new Error("no MIDI file named for " + JSON.stringify(name) + " on bitmidi.com or midis101.com: try another spelling, or open a MIDI file yourself");
+  say("Comparing " + found.length + " MIDI file" + (found.length > 1 ? "s" : ""));
   const dir = await mkdtemp(join(tmpdir(), "band-"));
   try {
     await Promise.all(
       found.map(async (m, i) => {
-        const r = await fetch(m.url, { headers: { "User-Agent": BROWSER, ...(m.referer ? { Referer: m.referer } : {}) } }).catch(() => null);
+        const r = await fetchMidi(m);
         if (r?.ok) await writeFile(join(dir, i + ".mid"), Buffer.from(await r.arrayBuffer()));
       }),
     );
@@ -173,10 +201,62 @@ async function makeSong(q: URLSearchParams): Promise<unknown> {
     const describe = (r: { file: string; summary: string }) => found[Number(r.file.split(".")[0])].name + " (" + r.summary + ")";
     const site = (r: { file: string }) => found[Number(r.file.split(".")[0])].site;
     const source = describe(arrangement) + " from " + site(arrangement) + (words ? ", with the lyrics of " + describe(words) : "");
-    return await importBytes(await readFile(join(dir, arrangement.file)), name, q, source, words ? await readFile(join(dir, words.file)) : undefined);
+    say("Using " + describe(arrangement));
+    const asked = new URLSearchParams(q);
+    asked.set("lyrics", [name, artist].filter(Boolean).join(" "));
+    const made = await importBytes(await readFile(join(dir, arrangement.file)), name, asked, say, source, words ? await readFile(join(dir, words.file)) : undefined);
+    const ranked = [...rated].sort((a, b) => b.arrangement - a.arrangement).map((r) => ({ ...found[Number(r.file.split(".")[0])], summary: r.summary, arrangement: r.arrangement }));
+    await writeFile(join(SHOWS, made.id, "found.json"), JSON.stringify(ranked, null, 2) + "\n");
+    return made;
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * The song made again from another of the MIDI files found for it (found.json's index): what was
+ * chosen for the old file's tracks doesn't fit the new one's, so only how it was made carries over.
+ */
+async function useFile(id: string, index: number, say: Say): Promise<unknown> {
+  const dir = join(SHOWS, id);
+  const found = JSON.parse(await readFile(join(dir, "found.json"), "utf8")) as Found[];
+  const m = found[index];
+  if (!m) throw new Error("no such file found for this song");
+  say("Fetching " + m.name);
+  const r = await fetchMidi(m);
+  if (!r?.ok) throw new Error(m.name + " couldn't be fetched from " + m.site);
+  const bytes = Buffer.from(await r.arrayBuffer());
+  if (bytes.subarray(0, 4).toString("latin1") !== "MThd") throw new Error(m.name + " isn't a MIDI file");
+  await writeFile(join(dir, "source.mid"), bytes);
+  await rm(join(dir, "lyrics.mid"), { force: true });
+  await rm(join(dir, "recording.json"), { force: true });
+  say("Making the parts and fitting the words");
+  const made = (await band(["import", id, "--fresh", "--source", m.name + " (" + (m.summary ?? "") + ") from " + m.site])) as { warnings: string[] };
+  return { id, warnings: [...made.warnings, ...(await sing(id, say))] };
+}
+
+/** The song made again from its file with what the page says its tracks are, then sung. */
+async function rearrange(req: IncomingMessage, id: string, say: Say): Promise<unknown> {
+  await writeFile(join(SHOWS, id, "song.json"), JSON.stringify(JSON.parse((await body(req)).toString()), null, 2) + "\n");
+  say("Making the parts again");
+  const made = (await band(["import", id])) as { warnings: string[] };
+  return { id, warnings: [...made.warnings, ...(await sing(id, say))] };
+}
+
+/** a song's videos, newest first, with their sizes (bytes) */
+async function videos(id: string): Promise<{ name: string; url: string; bytes: number }[]> {
+  const dir = join(SHOWS, id, "videos");
+  const names = (await readdir(dir).catch(() => [] as string[])).filter((f) => f.endsWith(".mp4"));
+  const list = await Promise.all(names.map(async (name) => ({ name, url: "/shows/" + id + "/videos/" + name, ...(await stat(join(dir, name)).then((s) => ({ bytes: s.size, time: s.mtimeMs }))) })));
+  return list.sort((a, b) => b.time - a.time).map(({ name, url, bytes }) => ({ name, url, bytes }));
+}
+
+/** A song's video shown in the Finder (the dev server runs on the Mac the page is on). */
+async function reveal(id: string, name: string): Promise<unknown> {
+  const file = join(SHOWS, id, "videos", name);
+  if (!(await exists(file))) throw new Error("no such video");
+  await new Promise<void>((ok, fail) => execFile("open", ["-R", file], (err) => (err ? fail(err) : ok())));
+  return {};
 }
 
 /** the largest a clip should be (bytes): what can be sent and posted without trouble */
@@ -349,11 +429,21 @@ export function bandRoutes(): Plugin {
           res.end(JSON.stringify(data));
         };
         const run = (work: Promise<unknown>) => work.then((data) => answer(200, data), (e: unknown) => answer(400, { error: e instanceof Error ? e.message : String(e) }));
+        // a long job answers a line of JSON for each step it takes ({ step }), then its result (or { error })
+        const steps = (work: (say: Say) => Promise<unknown>) => {
+          res.setHeader("Content-Type", "application/x-ndjson");
+          const line = (data: unknown) => res.write(JSON.stringify(data) + "\n");
+          work((step) => line({ step })).then(line, (e: unknown) => line({ error: e instanceof Error ? e.message : String(e) })).finally(() => res.end());
+        };
         const id = q.get("id") ?? "";
         if (req.method === "GET" && url.pathname === "/songs") return run(songs());
         if (req.method === "GET" && url.pathname === "/search") return run(search(q.get("q") ?? ""));
-        if (req.method === "POST" && url.pathname === "/import") return run(importSong(req, q));
-        if (req.method === "POST" && url.pathname === "/make") return run(makeSong(q));
+        if (req.method === "POST" && url.pathname === "/import") return steps((say) => importSong(req, q, say));
+        if (req.method === "POST" && url.pathname === "/make") return steps((say) => makeSong(q, say));
+        if (req.method === "POST" && url.pathname === "/use-file" && /^[\w-]+$/.test(id)) return steps((say) => useFile(id, Number(q.get("index")), say));
+        if (req.method === "POST" && url.pathname === "/rearrange" && /^[\w-]+$/.test(id)) return steps((say) => rearrange(req, id, say));
+        if (req.method === "GET" && url.pathname === "/videos" && /^[\w-]+$/.test(id)) return run(videos(id));
+        if (req.method === "POST" && url.pathname === "/reveal" && /^[\w-]+$/.test(id) && /^[\w.-]+\.mp4$/.test(q.get("name") ?? "")) return run(reveal(id, q.get("name")!));
         if (req.method === "POST" && url.pathname === "/acappella") return run(acappella(req, q));
         if (req.method === "POST" && url.pathname === "/compare" && /^[\w-]+$/.test(id)) return run(compare(id));
         if (req.method === "POST" && url.pathname === "/align" && /^[\w-]+$/.test(id)) return run(align(req, id, q.get("name") ?? ""));

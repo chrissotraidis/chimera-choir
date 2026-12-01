@@ -36,7 +36,14 @@ export interface MidiImport {
   sung?: Alignment;
   /** the syllables `render notes` will read in a text (the engine's lyricsToSyllables) */
   syllables: (text: string) => number;
+  /** what the user says a track is (by its index among the tracks with notes), and octaves to move it */
+  roles?: Arrange;
 }
+
+/** what a track is: the singer, a backing voice, an instrument played on a voice, or left out */
+export type Role = "lead" | "backing" | "instrument" | "off";
+/** by track: what it is, the octaves it moves, and (for one left out, to list it) what it was called */
+export type Arrange = Record<number, { role?: Role; octave?: number; name?: string }>;
 
 export type Note = { start: number; end: number; midi: number };
 
@@ -725,25 +732,31 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
   });
   const scale = [...weight.keys()].sort((a, b) => weight[b] - weight[a]).slice(0, 7).reduce((m, pc) => m | (1 << pc), 0);
   // a synth lead stands in for the singer only in a file with no voice track: beside one it's a keyboard
-  const hasVoiceTrack = tracks.some((t) => !t.instrument.percussion && t.notes.length >= 8 && isVoice(t));
+  // a track the user named a voice or an instrument is that; else it's a voice by its name and sound
+  const roleOf = (track: number) => o.roles?.[track]?.role;
+  const voiceTrack = (t: (typeof tracks)[number], track: number) => (roleOf(track) ? roleOf(track) === "lead" || roleOf(track) === "backing" : isVoice(t));
+  const hasVoiceTrack = tracks.some((t, track) => !t.instrument.percussion && t.notes.length >= 8 && voiceTrack(t, track));
   tracks.forEach((t, track) => {
     if (t.instrument.percussion) {
       drumNotes.push(...t.notes);
       return;
     }
+    if (roleOf(track) === "off") return;
     const family = t.instrument.family;
     const low = family === "bass";
     // a notation program's default track name ("Staff-3", "Track 2") says nothing: the instrument's does
     const generic = /^(staff|track|untitled|instrument|part)?[\s_-]*\d*$/i.test(t.name.trim());
-    const name = (generic ? t.instrument.name : t.name.trim()).replace(/^./, (c) => c.toUpperCase());
-    const vocal = isVoice(t) || (family === "synth lead" && !hasVoiceTrack);
+    const named = roleOf(track) === "lead" ? "Lead vocal" : roleOf(track) === "backing" ? "Backing vocal" : generic ? t.instrument.name : t.name.trim();
+    const name = named.replace(/^./, (c) => c.toUpperCase());
+    const vocal = voiceTrack(t, track) || (family === "synth lead" && !hasVoiceTrack && !roleOf(track));
+    const octave = 12 * (o.roles?.[track]?.octave ?? 0);
     // a voice track that sings chords a quarter of the time is two voices: its top and bottom notes
     const starts = new Map<number, number>();
     for (const n of t.notes) starts.set(stepOf(n.ticks), (starts.get(stepOf(n.ticks)) ?? 0) + 1);
     const chords = [...starts.values()].filter((c) => c > 1).length / starts.size;
-    const voices = isVoice(t) && chords >= 0.25 ? [{ suffix: " (high)", bottom: false }, { suffix: " (low)", bottom: true }] : [{ suffix: "", bottom: low }];
+    const voices = voiceTrack(t, track) && chords >= 0.25 ? [{ suffix: " (high)", bottom: false }, { suffix: " (low)", bottom: true }] : [{ suffix: "", bottom: low }];
     for (const v of voices) {
-      const notes = crop(toLine(t.notes, ppq, v.bottom));
+      const notes = crop(toLine(t.notes, ppq, v.bottom)).map((n) => ({ ...n, midi: n.midi + octave }));
       const key = notes.map((n) => n.start + ":" + n.midi).join(",");
       if (notes.length < 8 || seen.has(key)) continue;
       seen.add(key);
@@ -752,6 +765,8 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
   });
   const beat = beatText(drumNotes, ppq, from / STEPS, to / STEPS, barBeats);
   if (/[^.\s|]/.test(beat)) drums.push(beat);
+  // the track the user named the singer, if they did: it takes the words, however well others fit them
+  const namedLead = lines.find((l) => roleOf(l.track) === "lead");
 
   // the lyrics go to the line most of them fall on: the file's own, else borrowed from another file of the song
   let pieces = lyricPieces(bytes, ppq).map((p) => ({ ...p, step: p.step - from })).filter((p) => p.step >= 0 && p.step < to - from);
@@ -763,8 +778,8 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
     if (!pieces.length) warnings.push("The other file's melody didn't match this one's, so its lyrics couldn't be borrowed.");
   }
   if (pieces.length) {
-    const singer = lines.reduce<Line | null>((best, l) => (!best || lyricMatches(l.notes, pieces) > lyricMatches(best.notes, pieces) ? l : best), null);
-    if (singer && lyricMatches(singer.notes, pieces) >= pieces.length / 2) {
+    const singer = namedLead ?? lines.reduce<Line | null>((best, l) => (!best || lyricMatches(l.notes, pieces) > lyricMatches(best.notes, pieces) ? l : best), null);
+    if (singer && (singer === namedLead || lyricMatches(singer.notes, pieces) >= pieces.length / 2)) {
       const lyrics = fitLyrics(singer.notes, pieces, "la", o.syllables);
       if (lyrics) {
         singer.lyrics = lyrics;
@@ -833,7 +848,7 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
   // and the voices moving with it (the same rhythm: a vocal trio sings the words together)
   if (!lines.some((l) => l.lyrics) && o.timedLyrics?.lines.length) {
     const voices = lines.filter((l) => isVoiceLine(l) && !l.low);
-    const candidates = voices.length ? voices : lines.filter((l) => !l.low);
+    const candidates = namedLead ? [namedLead] : voices.length ? voices : lines.filter((l) => !l.low);
     const phraseStarts = (l: Line) => l.notes.filter((n, i) => i === 0 || n.start - l.notes[i - 1].end >= STEPS).map((n) => n.start);
     // where the recording's seconds fall in this file: stretched (an arrangement's tempo is seldom the
     // record's: from 0.8 to 1.25 times) and moved (its intro is seldom as long: within 12 s), as puts
@@ -881,7 +896,8 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
           for (let k = 0; k < o.syllables(words); k++, step += STEPS / 2) backing.push({ start: step, end: step + STEPS / 2, midi: near });
           said.push(words);
         }
-        lines.push({ name: "Backing vocal", family: "ensemble", notes: backing, low: false, vocal: true, lyrics: said.join("\n"), track: singer.track });
+        // made here, of no track of the file's (-1): what a track is said to be doesn't change it
+        lines.push({ name: "Backing vocal", family: "ensemble", notes: backing, low: false, vocal: true, lyrics: said.join("\n"), track: -1 });
         warnings.push(unsung.length + " lyric line(s) aren't in the tune's part, so a backing voice sings them at their time, an eighth note a syllable.");
       };
       const failed = "The lyrics found online couldn't be fitted to the melody, so the voices sing without words.";
@@ -1016,14 +1032,17 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
       return { ...n, midi: m };
     });
     // sung parts are named for what they are: the lead, backing vocals, voices singing without words
-    const base = l.together && l !== melody ? "Harmony" : l.lyrics && l !== melody && !l.harmony ? "Backing vocal" : !l.lyrics && isVoiceLine(l) ? "Voice" : l.name;
+    const base = roleOf(l.track) === "backing" ? "Backing vocal" : l.together && l !== melody ? "Harmony" : l.lyrics && l !== melody && !l.harmony ? "Backing vocal" : !l.lyrics && isVoiceLine(l) ? "Voice" : l.name;
     const count = (names.get(base) ?? 0) + 1;
     names.set(base, count);
     const name = count > 1 || ["Backing vocal", "Voice", "Harmony"].includes(base) ? base + " " + count : base;
     const scat = /oohs/i.test(l.name) ? "ooh" : isVoiceLine(l) ? "ah" : (SCAT[l.family] ?? "da");
     // the lead is in front when it has words; voices singing without them are all one level
     const gain = l.together ? GAIN.together : l === melody && l.lyrics ? GAIN.lead : l.harmony ? GAIN.harmony : l.lyrics ? GAIN.backing : l.vocal ? GAIN.vocal : l.low ? GAIN.bass : GAIN.other;
-    const part: BandPart = { name, body, gain, notes: notesText(notes, barSteps) };
+    // the file's track it came from (an added harmony or a measured lead has none): what the page
+    // says that track is goes back to it
+    const fromTrack = l.harmony || l.track < 0 ? {} : { track: l.track };
+    const part: BandPart = { name, body, gain, ...fromTrack, notes: notesText(notes, barSteps) };
     return l.lyrics ? { ...part, lyrics: l.lyrics } : { ...part, scat };
   });
   for (const beat of drums.slice(0, 1)) parts.push({ name: "Drums", body: "male", gain: GAIN.drums, beat });

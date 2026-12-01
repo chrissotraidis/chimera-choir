@@ -17,12 +17,24 @@ bun run band          # builds the wasm and opens http://127.0.0.1:5317/?band=
 
 ## Make a video
 
-1. Type a song's name and press **Make**. Takes a minute or two for a whole song.
-2. Listen. Each part has mute, solo and volume; edit its notes, words or voice and press **Render**.
+1. Type a song, or a song and its artist ("What a Fool Believes by the Doobie Brothers": the artist
+   helps find the right words), pick who sings it (**By range**, **Men** or **Women**) and press
+   **Make**. Each step shows as it's taken; a whole song takes a minute or two. With **Then record a
+   Reels video** on (the default), the video is made as soon as the song opens.
+2. Listen, and fix what's off in the side panel:
+   - **MIDI file**: the other files found for the song, best first. Choosing one makes the song
+     again from it.
+   - **Singers**: men or women sing every part that sings like a voice.
+   - Each part: its voice, mute, solo and volume; what its track is (**Lead vocal**, **Backing
+     vocal**, **Instrument**, **Left out**) and octaves to move it. A track's role or octave makes
+     the song again from its file (**Remake and sing**), keeping the voices, volumes and names given
+     the other parts; the lead stays the lead unless another track is named it. Its notes, words or
+     beat are under **Notes and words**.
+   - **Song settings**: tempo, transpose, and timing the lead to a recording of the song you have.
 3. Pick a format (Reels 9:16, Feed 4:5, Square) and press **Record video**. The clip is drawn a
    frame at a time at 60 fps (smooth at any number of heads), then the server mixes the parts'
    own tracks under it at -14 LUFS and saves an MP4 under about 95 MB in
-   `public/shows/<song>/videos/`.
+   `public/shows/<song>/videos/`. **Videos** lists a song's videos, each with **Show in Finder**.
 
 ## Match a recording (for the lead to sing as the record does)
 
@@ -46,8 +58,9 @@ in the song's folder in `public/shows/` (gitignored); the video's voices are all
 
 ## From a recording alone (a cappella)
 
-Choosing a recording of the song you have on **Make** builds the band from the record with no MIDI
-file (`POST /band/acappella`, `tools/band-stems.py` then `tools/recording-to-band.ts`):
+`POST /band/acappella` builds the band from a recording of the song you have, with no MIDI file
+(`tools/band-stems.py` then `tools/recording-to-band.ts`). It's off the page: on Elenore its parts
+came out far from the record by ear (bass and beatbox especially), so songs are made from MIDI files.
 
 1. Demucs splits vocals, drums, bass and the rest. A karaoke model splits the vocals into lead and
    backing.

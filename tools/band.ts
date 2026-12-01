@@ -40,7 +40,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { Midi } from "@tonejs/midi";
-import { midiToSong, rateMidi, type Alignment } from "./midi-to-band.ts";
+import { midiToSong, rateMidi, type Alignment, type Arrange } from "./midi-to-band.ts";
 import { recordingToSong, type Stems } from "./recording-to-band.ts";
 
 export interface BandPart {
@@ -51,6 +51,8 @@ export interface BandPart {
   lyrics?: string;
   scat?: string;
   beat?: string;
+  /** the MIDI file's track it was made from (its index among the tracks with notes) */
+  track?: number;
 }
 
 export interface BandSong {
@@ -64,6 +66,34 @@ export interface BandSong {
   source?: string;
   /** the record's own tempo, which nods the heads (a song from a recording runs at 240 BPM: beats of a quarter second) */
   tempo?: number;
+  /** how it was made from its MIDI file, so it can be made again the same way */
+  made?: { start: number; length: number; harmonies: number; lyricsSearch?: string };
+  /** what the page says the file's tracks are (singer, backing voice, instrument, left out) and octaves to move them */
+  arrange?: Arrange;
+  /** who sings the parts with words; missing, the voice each part's range suits */
+  singers?: "men" | "women";
+}
+
+/**
+ * A song made again keeps what was chosen for its parts: a part from the same track (or of the same
+ * name, for one of no track) and of the same kind (words, a sung syllable, a beat) keeps its voice,
+ * level and name (a name only between two parts neither of which is the lead, so a track made the
+ * singer is called that). A sung part that keeps nothing takes the song's singers.
+ */
+function keepEdits(parts: BandPart[], before: BandPart[], singers?: BandSong["singers"]): BandPart[] {
+  const kind = (p: BandPart) => (p.beat !== undefined ? "beat" : p.lyrics !== undefined ? "words" : "syllable");
+  const keyOf = (p: BandPart, list: BandPart[]) => {
+    const like = list.filter((q) => (q.track ?? q.name) === (p.track ?? p.name) && kind(q) === kind(p));
+    return (p.track ?? p.name) + "/" + kind(p) + "/" + like.indexOf(p);
+  };
+  const old = new Map(before.map((p) => [keyOf(p, before), p]));
+  const sung = (p: BandPart) => p.lyrics !== undefined || /^(lead vocal|backing vocal|harmony|voice)/i.test(p.name);
+  return parts.map((p) => {
+    const was = old.get(keyOf(p, parts));
+    if (!was) return singers && sung(p) ? { ...p, body: singers === "men" ? "male" : "female" } : p;
+    const lead = /^lead vocal/i;
+    return { ...p, body: was.body, gain: was.gain, name: lead.test(was.name) || lead.test(p.name) ? p.name : was.name };
+  });
 }
 
 /** a song's lyric lines, each at its time (s) in a recording `duration` s long, and where they're from */
@@ -225,26 +255,48 @@ if (import.meta.main) {
       const lyricsFrom = await readFile(join(dir, "lyrics.mid")).then((b) => new Uint8Array(b), () => undefined);
       // a recording measured by tools/band-align.py: the lead sings as it does there
       const sung = await readFile(join(dir, "recording.json"), "utf8").then((t) => JSON.parse(t) as Alignment, () => undefined);
+      // the song made before from this file: how it was made, what its tracks were said to be, and what
+      // its parts were given (--fresh: made from a new file, so only how it was made carries over)
+      const before = await readFile(join(dir, "song.json"), "utf8").then((t) => JSON.parse(t) as BandSong, () => undefined);
+      const fresh = rest.includes("--fresh");
+      const made = {
+        start: Number(option("--start") ?? before?.made?.start ?? 0),
+        length: Number(option("--length") ?? before?.made?.length ?? 0),
+        harmonies: Number(option("--harmonies") ?? before?.made?.harmonies ?? 0),
+        lyricsSearch: option("--lyrics-search") ?? before?.made?.lyricsSearch,
+      };
+      const asked = option("--singers") ?? before?.singers;
+      const singers = asked === "men" || asked === "women" ? asked : undefined;
+      // the singer stays the singer while other tracks change (a track made a voice could fit the words
+      // better), unless the page named another track the lead
+      const lead = before?.parts.find((p) => /^lead vocal/i.test(p.name) && p.track !== undefined);
+      const kept = fresh ? undefined : before?.arrange;
+      const named = kept && Object.values(kept).some((a) => a.role === "lead");
+      const arrange = kept && lead && !named ? { ...kept, [lead.track!]: { role: "lead" as const, ...kept[lead.track!] } } : kept;
       // lines timed on a recording: found before (kept beside the song), else looked up
       let timedLyrics = await readFile(join(dir, "timed-lyrics.json"), "utf8").then((t) => JSON.parse(t) as TimedLyrics, () => undefined);
-      const search = option("--lyrics-search");
+      const search = made.lyricsSearch;
       if (!timedLyrics && search) {
         timedLyrics = (await findLyrics(search, new Midi(bytes).duration).catch(() => null)) ?? undefined;
         if (timedLyrics) await writeFile(join(dir, "timed-lyrics.json"), JSON.stringify(timedLyrics, null, 2) + "\n");
       }
       const { song, warnings, borrowed } = midiToSong(bytes, {
-        title: option("--title") ?? id,
-        start: Number(option("--start") ?? 0),
-        length: Number(option("--length") ?? 0),
-        harmonies: Number(option("--harmonies") ?? 0),
+        title: option("--title") ?? before?.title ?? id,
+        start: made.start,
+        length: made.length,
+        harmonies: made.harmonies,
         lyricsFrom,
         timedLyrics,
         sung,
+        roles: arrange,
         syllables: await syllableCounter(),
       });
+      const parts = keepEdits(song.parts, fresh ? [] : (before?.parts ?? []), singers);
+      // the file it's from, as said when it was first made
+      const source = option("--source") ?? (before?.source ?? "").replace(/; words from .*$/, "");
       // where the words came from, if they came from the lyrics site (a file with its own sings those)
       const words = timedLyrics && song.parts.some((p) => p.lyrics) && !lyricsFrom && !rateMidi(bytes).lyrics ? "; words from " + timedLyrics.source : "";
-      await writeFile(join(dir, "song.json"), JSON.stringify({ ...song, source: (option("--source") ?? "") + words }, null, 2) + "\n");
+      await writeFile(join(dir, "song.json"), JSON.stringify({ ...song, parts, source: source + words, made, singers, arrange }, null, 2) + "\n");
       console.log(JSON.stringify({ id, warnings, borrowed }));
     } else throw new Error("unknown command " + JSON.stringify(command) + ": render or import");
   } catch (e) {

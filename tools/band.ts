@@ -242,8 +242,8 @@ if (import.meta.main) {
         sung,
         syllables: await syllableCounter(),
       });
-      // where the words came from, if they came from the lyrics site
-      const words = timedLyrics && song.parts.some((p) => p.lyrics) && !lyricsFrom ? "; words from " + timedLyrics.source : "";
+      // where the words came from, if they came from the lyrics site (a file with its own sings those)
+      const words = timedLyrics && song.parts.some((p) => p.lyrics) && !lyricsFrom && !rateMidi(bytes).lyrics ? "; words from " + timedLyrics.source : "";
       await writeFile(join(dir, "song.json"), JSON.stringify({ ...song, source: (option("--source") ?? "") + words }, null, 2) + "\n");
       console.log(JSON.stringify({ id, warnings, borrowed }));
     } else throw new Error("unknown command " + JSON.stringify(command) + ": render or import");

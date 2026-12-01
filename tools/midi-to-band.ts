@@ -724,6 +724,8 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
     masks.set(track, mask);
   });
   const scale = [...weight.keys()].sort((a, b) => weight[b] - weight[a]).slice(0, 7).reduce((m, pc) => m | (1 << pc), 0);
+  // a synth lead stands in for the singer only in a file with no voice track: beside one it's a keyboard
+  const hasVoiceTrack = tracks.some((t) => !t.instrument.percussion && t.notes.length >= 8 && isVoice(t));
   tracks.forEach((t, track) => {
     if (t.instrument.percussion) {
       drumNotes.push(...t.notes);
@@ -734,7 +736,7 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
     // a notation program's default track name ("Staff-3", "Track 2") says nothing: the instrument's does
     const generic = /^(staff|track|untitled|instrument|part)?[\s_-]*\d*$/i.test(t.name.trim());
     const name = (generic ? t.instrument.name : t.name.trim()).replace(/^./, (c) => c.toUpperCase());
-    const vocal = isVoice(t) || family === "synth lead";
+    const vocal = isVoice(t) || (family === "synth lead" && !hasVoiceTrack);
     // a voice track that sings chords a quarter of the time is two voices: its top and bottom notes
     const starts = new Map<number, number>();
     for (const n of t.notes) starts.set(stepOf(n.ticks), (starts.get(stepOf(n.ticks)) ?? 0) + 1);

@@ -34,7 +34,13 @@ bun run band          # builds the wasm and opens http://127.0.0.1:5317/?band=
 3. Pick a format (Reels 9:16, Feed 4:5, Square) and press **Record video**. The clip is drawn a
    frame at a time at 60 fps (smooth at any number of heads), then the server mixes the parts'
    own tracks under it at -14 LUFS and saves an MP4 under about 95 MB in
-   `public/shows/<song>/videos/`. **Videos** lists a song's videos, each with **Show in Finder**.
+   `public/shows/<song>/videos/`. The footer shows how far the video has got and about how long is
+   left; when it's done it opens in a player (Escape closes it). **Videos** lists a song's videos,
+   to watch again or show in the Finder.
+
+On the song's page a head lights while it sings, clicking a head brings its part up in the side
+panel, and Space plays and pauses. The home page lists the songs made before, each with a frame of
+its newest video.
 
 ## Match a recording (for the lead to sing as the record does)
 
@@ -82,9 +88,12 @@ The song runs at 240 BPM so every part keeps the record's own timing to 31 ms.
 `tools/band-plugin.ts` (the dev server's `/band/*` routes) and `tools/band.ts` (the CLI), with
 `tools/midi-to-band.ts` making the parts:
 
-- **Finds MIDI files** on bitmidi.com named for the song (every word asked for, as many times:
-  "Monday Monday" isn't "Manic Monday"), and takes the one with the most voice tracks, less 5 for
-  each track named for one instrument and set to another.
+- **Finds MIDI files** on bitmidi.com and midis101.com named for the song (every word asked for, as
+  many times: "Monday Monday" isn't "Manic Monday"), and takes the one with the most voice tracks,
+  less 5 for each track named for one instrument and set to another. A file with its own karaoke
+  lyrics is taken instead if it plays two thirds as much: its words are timed to its own tune (on
+  Amazing Grace the fullest file borrowed none that fitted, and its lead sang 3 lines of 16; the
+  karaoke file's sang all 16). The rest are kept in `found.json`, for the page's **MIDI file** menu.
 - **Words**: the file's own karaoke lyrics; else those of another file of the song, its melody
   aligned note for note with this one's; else lines timed on the recording from lrclib.net (the
   artist with the most entries of the song's length: an original has many reissues, a cover one),

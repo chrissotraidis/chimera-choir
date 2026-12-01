@@ -46,7 +46,7 @@ import type { Plugin } from "vite";
 const ROOT = process.cwd();
 const SHOWS = join(ROOT, "public/shows");
 const BUN = process.versions.bun ? process.execPath : "bun";
-const TYPES: Record<string, string> = { ".json": "application/json", ".wav": "audio/wav", ".mp4": "video/mp4", ".mid": "audio/midi" };
+const TYPES: Record<string, string> = { ".json": "application/json", ".wav": "audio/wav", ".mp4": "video/mp4", ".mid": "audio/midi", ".jpg": "image/jpeg" };
 
 function band(args: string[]): Promise<unknown> {
   return new Promise((ok, fail) =>
@@ -71,14 +71,35 @@ async function exists(path: string): Promise<boolean> {
   return stat(path).then(() => true, () => false);
 }
 
-async function songs(): Promise<{ id: string; title: string }[]> {
+/**
+ * The songs in public/shows: each with how many parts it has and, if it has a video, a frame of its
+ * newest one (made from the video the first time it's asked for, kept beside it as .jpg).
+ */
+async function songs(): Promise<{ id: string; title: string; parts: number; poster?: string }[]> {
   await mkdir(SHOWS, { recursive: true });
   const list = [];
   for (const id of (await readdir(SHOWS)).sort()) {
     const file = join(SHOWS, id, "song.json");
-    if (await exists(file)) list.push({ id, title: (JSON.parse(await readFile(file, "utf8")) as { title?: string }).title ?? id });
+    if (!(await exists(file))) continue;
+    const song = JSON.parse(await readFile(file, "utf8")) as { title?: string; parts?: unknown[] };
+    const newest = (await videos(id))[0];
+    const poster = newest && (await posterOf(id, newest.name));
+    list.push({ id, title: song.title ?? id, parts: song.parts?.length ?? 0, ...(poster ? { poster } : {}) });
   }
   return list;
+}
+
+/** a frame from a third of the way into a song's video, small, for its card: where the page can fetch it */
+async function posterOf(id: string, name: string): Promise<string | undefined> {
+  const video = join(SHOWS, id, "videos", name);
+  const jpg = video.replace(/\.mp4$/, ".jpg");
+  if (!(await exists(jpg))) {
+    const seconds = await new Promise<number>((ok) =>
+      execFile("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video], (err, text) => ok(err ? 0 : Number(text) || 0)),
+    );
+    await ffmpeg(["-ss", (seconds / 3).toFixed(1), "-i", video, "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "4", jpg]).catch(() => {});
+  }
+  return (await exists(jpg)) ? "/shows/" + id + "/videos/" + name.replace(/\.mp4$/, ".jpg") : undefined;
 }
 
 const BROWSER = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36";
@@ -196,7 +217,11 @@ async function makeSong(q: URLSearchParams, say: Say): Promise<unknown> {
     );
     const rated = (await band(["pick", dir])) as { file: string; score: number; arrangement: number; lyrics: boolean; summary: string }[];
     if (!rated.length) throw new Error("none of the MIDI files found for " + JSON.stringify(name) + " could be read");
-    const arrangement = rated.reduce((a, b) => (b.arrangement > a.arrangement ? b : a));
+    // a file with its own lyrics times every syllable on its tune (borrowed lyrics fit another file's
+    // tune, and often don't): it's taken if it plays two thirds as much as the fullest arrangement
+    const fullest = rated.reduce((a, b) => (b.arrangement > a.arrangement ? b : a));
+    const sung = rated.filter((r) => r.lyrics && r.arrangement >= (2 / 3) * fullest.arrangement).sort((a, b) => b.arrangement - a.arrangement)[0];
+    const arrangement = sung ?? fullest;
     const words = arrangement.lyrics ? undefined : rated.find((r) => r.lyrics);
     const describe = (r: { file: string; summary: string }) => found[Number(r.file.split(".")[0])].name + " (" + r.summary + ")";
     const site = (r: { file: string }) => found[Number(r.file.split(".")[0])].site;
@@ -290,6 +315,8 @@ async function video(req: IncomingMessage, id: string, name: string, q: URLSearc
   await mkdir(dir, { recursive: true });
   const raw = join(dir, name + ".recorded");
   const out = join(dir, name + ".mp4");
+  // a video made again under the same name gets a new frame for its card
+  await rm(join(dir, name + ".jpg"), { force: true });
   await writeFile(raw, await body(req));
   try {
     const fps = Number(q.get("fps"));

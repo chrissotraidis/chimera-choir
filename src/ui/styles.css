@@ -2806,6 +2806,7 @@ input[type="range"]::-moz-range-thumb {
   display: grid;
   min-height: 0;
   transition: opacity 0.2s;
+  cursor: pointer;
 }
 
 .band-cell.silent,
@@ -3140,35 +3141,144 @@ input[type="range"]::-moz-range-thumb {
 }
 
 .band-saved {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 10px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
 .band-saved a {
-  display: block;
-  padding: 8px 12px;
+  display: grid;
+  gap: 4px;
+  padding: 6px;
   border: 1px solid var(--line-strong);
   color: var(--text);
-  font-size: 13px;
-  letter-spacing: 0.06em;
   text-decoration: none;
-  text-transform: uppercase;
 }
 
 .band-saved a:hover {
   border-color: var(--text);
+  box-shadow: var(--glow-blue);
+}
+
+/* a song's card: a frame of its video (9:16), else an empty frame, then its title and parts */
+.band-saved img,
+.band-poster-empty {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 9 / 16;
+  object-fit: cover;
+  background: #000;
+  border: 1px solid var(--frame);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--label-quiet);
+}
+
+.band-card-title {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+.band-card-sub {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--label-quiet);
 }
 
 .band-video {
   flex: none;
+  padding: 0;
+  background: none;
+  border: none;
+  cursor: pointer;
   font-size: 12px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--green);
+}
+
+/* the page's heads: one that sings now lights as a clip's box does; one picked is outlined */
+.band-cell.sounding .screen {
+  border-color: var(--blue);
+  box-shadow: 0 0 8px rgba(79, 182, 242, 0.35);
+}
+
+.band-cell.selected .screen,
+.band-part.selected {
+  border-color: var(--ink);
+}
+
+/* the video being made, in the footer: what's happening, how far, how long is left */
+.band-progress {
+  display: grid;
+  flex: 0 1 420px;
+  gap: 6px;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  color: var(--ink);
+}
+
+.band-progress-bar {
+  display: block;
+  height: 4px;
+  background: var(--frame);
+}
+
+.band-progress-bar span {
+  display: block;
+  height: 100%;
+  background: var(--amber);
+  box-shadow: 0 0 6px var(--amber);
+  transition: width 0.25s linear;
+}
+
+/* the video just made, to watch, over the page */
+.band-result {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.85);
+}
+
+.band-result-box {
+  display: flex;
+  gap: 20px;
+  max-height: 92vh;
+  padding: 16px;
+  background: #000;
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--glow-blue);
+}
+
+.band-result video {
+  max-height: calc(92vh - 32px);
+  max-width: 50vw;
+  background: #000;
+}
+
+.band-result-side {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 240px;
+}
+
+.band-result-side .band-new {
+  text-align: center;
+}
+
+.band-result-side .primary {
+  margin-top: auto;
 }
 
 .band-part-top {

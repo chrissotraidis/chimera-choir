@@ -141,6 +141,12 @@ type Found = { name: string; url: string; site: string; summary?: string };
 
 const sizeOf = (bytes: number) => (bytes / 1e6).toFixed(1) + " MB";
 
+/** a song made before, as the home page lists it */
+type Made = { id: string; title: string; parts: number; poster?: string };
+
+/** songs to try, each with MIDI files to be found (a karaoke file among them for most) */
+const EXAMPLES = ["Hotel California by the Eagles", "Dancing Queen by ABBA", "Don't Stop Believin' by Journey", "Good Vibrations by the Beach Boys", "Bohemian Rhapsody by Queen"];
+
 /** the song as Render last sent it, less the volumes (they change the mix at once) */
 const renderKey = (song: BandSong) => JSON.stringify(song, (k, v) => (k === "gain" ? undefined : v));
 /** what the song's tracks are said to be: when it changes, the song is made again from its file */
@@ -381,7 +387,7 @@ function download(href: string, name: string) {
  * choose its MIDI file yourself; or open a song made before.
  */
 function MakeSong() {
-  const [songs, setSongs] = useState<{ id: string; title: string }[]>([]);
+  const [songs, setSongs] = useState<Made[]>([]);
   const [name, setName] = useState("");
   const [singers, setSingers] = useState<"auto" | "men" | "women">("auto");
   /** record a Reels video as soon as the song is made */
@@ -447,6 +453,14 @@ function MakeSong() {
           Make
         </button>
       </form>
+      <div className="band-choice" role="group" aria-label="Songs to try">
+        <span>Try</span>
+        {EXAMPLES.map((example) => (
+          <Chip key={example} toggle={false} disabled={busy} onClick={() => setName(example)}>
+            {example}
+          </Chip>
+        ))}
+      </div>
       <div className="band-choice" role="group" aria-label="Singers">
         <span>Singers</span>
         {(["auto", "men", "women"] as const).map((s) => (
@@ -508,7 +522,11 @@ function MakeSong() {
           <ul className="band-saved">
             {songs.map((x) => (
               <li key={x.id}>
-                <a href={"?band=" + x.id}>{x.title}</a>
+                <a href={"?band=" + x.id}>
+                  {x.poster ? <img src={x.poster} alt="" loading="lazy" /> : <span className="band-poster-empty">No video yet</span>}
+                  <span className="band-card-title">{x.title}</span>
+                  <span className="band-card-sub">{x.parts} parts</span>
+                </a>
               </li>
             ))}
           </ul>
@@ -593,6 +611,13 @@ function BandSongPage(props: { id: string }) {
   const [steps, setSteps] = useState<string[] | null>(null);
   const seconds = useSeconds(steps !== null);
   const [videoList, setVideoList] = useState<{ name: string; url: string; bytes: number }[]>([]);
+  /** the video just made, shown to watch until closed */
+  const [made, setMade] = useState<{ name: string; url: string; bytes: number } | null>(null);
+  /** the part picked (by its head or its card): both are outlined, and its card scrolled to */
+  const [selected, setSelected] = useState<number | null>(null);
+  const cardRefs = useRef<(HTMLElement | null)[]>([]);
+  /** when the frames of the video being made began, for the time left */
+  const madeFrom = useRef(0);
   const [, setTick] = useState(0);
   const headsRef = useRef<HTMLElement>(null);
   /** the mix after a limiter (many voices peaking together would clip): the speakers and clips hear this */
@@ -664,6 +689,26 @@ function BandSongPage(props: { id: string }) {
     window.history.replaceState(null, "", "?band=" + props.id);
     setTimeout(record, 1500);
   }, [loaded]);
+
+  // Space plays and pauses, unless the focus is in a field or on another control; Escape closes the video
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMade(null);
+      const target = e.target as HTMLElement;
+      if (e.key !== " " || target.closest("input, textarea, select, button, a, video") || !transport || !loaded || busy || recording) return;
+      e.preventDefault();
+      if (transport.isPlaying) transport.pause();
+      else transport.play();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [transport, loaded, busy, recording]);
+
+  /** a part picked by its head: its card comes into view */
+  function pick(i: number) {
+    setSelected(i);
+    cardRefs.current[i]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
 
   const editPart = (i: number, change: Partial<BandPart>) => song && setSong({ ...song, parts: song.parts.map((p, k) => (k === i ? { ...p, ...change } : p)) });
   const flip = (list: boolean[], set: (l: boolean[]) => void, i: number) => set(parts.map((_, k) => (k === i ? !list[k] : !!list[k])));
@@ -754,7 +799,18 @@ function BandSongPage(props: { id: string }) {
 
   async function listVideos() {
     const r = await fetch("/band/videos?id=" + encodeURIComponent(props.id)).catch(() => null);
-    if (r?.ok) setVideoList(await r.json());
+    if (!r?.ok) return [];
+    const list = (await r.json()) as { name: string; url: string; bytes: number }[];
+    setVideoList(list);
+    return list;
+  }
+
+  /** a video just made: listed, saved to Downloads, and shown to watch */
+  async function finished(url: string, name: string) {
+    setVideo(url);
+    download(url, name + ".mp4");
+    const list = await listVideos();
+    setMade(list.find((v) => v.url === url) ?? { name: name + ".mp4", url, bytes: 0 });
   }
 
 
@@ -832,9 +888,7 @@ function BandSongPage(props: { id: string }) {
         download(URL.createObjectURL(file), file.name);
         throw new Error("the clip couldn't be remade for Instagram, so it's saved as the browser recorded it: " + (answer.error ?? ""));
       }
-      setVideo(answer.url);
-      listVideos();
-      download(answer.url, name + ".mp4");
+      await finished(answer.url, name);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -874,6 +928,7 @@ function BandSongPage(props: { id: string }) {
     transport.pause();
     headDriver.manual = true;
     setProgress(0);
+    madeFrom.current = performance.now();
     try {
       for (let k = 0; k < frames && !failure; k++) {
         transport.renderTime = k / FPS;
@@ -894,16 +949,15 @@ function BandSongPage(props: { id: string }) {
       }
       await encoder.flush();
       if (failure) throw failure;
-      setProgress(null);
+      // the frames are done: the server mixes the sound under them and finishes the file
+      setProgress(1);
       setRecording(null);
       setBusy(true);
       const q = new URLSearchParams({ id: props.id, name, fps: String(FPS), frames: String(frames), gains: gains.join(",") });
       const r = await fetch("/band/video?" + q, { method: "POST", body: new Blob(chunks as BlobPart[]) });
       const answer = (await r.json().catch(() => ({ error: r.statusText }))) as { url?: string; error?: string };
       if (!r.ok || !answer.url) throw new Error("the video couldn't be made: " + (answer.error ?? ""));
-      setVideo(answer.url);
-      listVideos();
-      download(answer.url, name + ".mp4");
+      await finished(answer.url, name);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -924,6 +978,11 @@ function BandSongPage(props: { id: string }) {
   const leftOut = Object.entries(song?.arrange ?? {}).filter(([, a]) => a.role === "off");
   const showFile: ShowFile | null = loaded && { title: loaded.show.title, audio: "", bpm: loaded.show.bpm, downbeat: loaded.show.downbeat, voices: [] };
   const heads = loaded?.voices.length ?? parts.length;
+  // the heads singing now (lit while playing), as a clip's boxes light
+  const sounding = (loaded?.voices ?? []).map((v) => st.playing && v.active.some(([a, b]) => st.time >= a && st.time <= b));
+  // the video being made: how far, and about how long is left (once a few percent are done)
+  const elapsed = (performance.now() - madeFrom.current) / 1000;
+  const left = progress !== null && progress > 0.03 && progress < 1 ? " · " + clock((elapsed * (1 - progress)) / progress) + " left" : "";
   // recording, every head is drawn at the size of a clip's box (at the heads' pixel ratio), however
   // many there are and whether or not they fit the window: squeezed to fit, they'd come out blurred
   const ratio = Math.min(1.5, window.devicePixelRatio || 1);
@@ -941,7 +1000,12 @@ function BandSongPage(props: { id: string }) {
         <main ref={headsRef} className="band-heads" style={headsStyle}>
           {loaded && transport && showFile ? (
             loaded.voices.map((v, i) => (
-              <div key={loaded.version + "-" + i} className={"band-cell" + (silent[i] ? " silent" : "")}>
+              <div
+                key={loaded.version + "-" + i}
+                className={"band-cell" + (silent[i] ? " silent" : "") + (sounding[i] && !recording ? " sounding" : "") + (selected === i && !recording ? " selected" : "")}
+                onClick={() => pick(i)}
+                title={"Edit " + v.name}
+              >
                 <Head name={v.name} track={v.track} words={v.words} show={showFile} transport={transport} facing={i % 2 ? -1 : 1} />
               </div>
             ))
@@ -993,7 +1057,14 @@ function BandSongPage(props: { id: string }) {
                 </button>
               </div>
               {song.parts.map((p, i) => (
-                <section key={i} className={"band-part" + (silent[i] ? " silent" : "")}>
+                <section
+                  key={i}
+                  ref={(el) => {
+                    cardRefs.current[i] = el;
+                  }}
+                  className={"band-part" + (silent[i] ? " silent" : "") + (selected === i ? " selected" : "")}
+                  onFocusCapture={() => setSelected(i)}
+                >
                   <div className="band-part-top">
                     <input type="text" aria-label="Part name" value={p.name} onChange={(e) => editPart(i, { name: e.target.value })} />
                     <Menu label={p.name + " voice"} value={p.body} options={[...BODIES]} onChange={(body) => editPart(i, { body })} />
@@ -1056,9 +1127,9 @@ function BandSongPage(props: { id: string }) {
                   {leftOut.map(([track, a]) => (
                     <div key={track} className="band-part-row">
                       <span className="band-hint">{a.name ?? "Track " + track}</span>
-                      <button disabled={busy || !!recording} onClick={() => song && setSong({ ...song, arrange: { ...song.arrange, [track]: { ...a, role: undefined } } })}>
+                      <Chip toggle={false} disabled={busy || !!recording} onClick={() => song && setSong({ ...song, arrange: { ...song.arrange, [track]: { ...a, role: undefined } } })}>
                         Bring back
-                      </button>
+                      </Chip>
                     </div>
                   ))}
                 </section>
@@ -1097,11 +1168,11 @@ function BandSongPage(props: { id: string }) {
                   <h2 className="band-heading">Videos</h2>
                   {videoList.map((v) => (
                     <div key={v.name} className="band-part-row">
-                      <a className="band-video" href={v.url} download>
+                      <button className="band-video" title="Watch it" onClick={() => setMade(v)}>
                         {v.name}
-                      </a>
+                      </button>
                       <span className="band-hint">{sizeOf(v.bytes)}</span>
-                      <button onClick={() => fetch("/band/reveal?id=" + encodeURIComponent(props.id) + "&name=" + encodeURIComponent(v.name), { method: "POST" })}>Show in Finder</button>
+                      <Chip toggle={false} onClick={() => fetch("/band/reveal?id=" + encodeURIComponent(props.id) + "&name=" + encodeURIComponent(v.name), { method: "POST" })}>Show in Finder</Chip>
                     </div>
                   ))}
                 </section>
@@ -1128,16 +1199,49 @@ function BandSongPage(props: { id: string }) {
           onChange={(e) => transport?.seek(Number(e.target.value))}
           style={{ "--pos": (st.duration ? (100 * st.time) / st.duration : 0) + "%" } as React.CSSProperties}
         />
-        {video && (
-          <a className="band-video" href={video} download>
-            Last video
-          </a>
+        {progress !== null ? (
+          <div className="band-progress" role="progressbar" aria-label="Making the video" aria-valuenow={Math.floor(progress * 100)} aria-valuemin={0} aria-valuemax={100}>
+            <span className="band-progress-text">{progress < 1 ? "Drawing the video " + Math.floor(progress * 100) + "%" + left : "Mixing the sound and saving the video…"}</span>
+            <span className="band-progress-bar">
+              <span style={{ width: progress * 100 + "%" }} />
+            </span>
+          </div>
+        ) : (
+          <>
+            {video && (
+              <button className="band-video" onClick={() => setMade(videoList.find((v) => v.url === video) ?? { name: video.split("/").pop() ?? "", url: video, bytes: 0 })}>
+                Last video
+              </button>
+            )}
+            <Menu label="Video format" value={format} options={(Object.keys(FORMATS) as Format[]).map((f) => ({ value: f, label: FORMATS[f].label }))} onChange={setFormat} />
+            <button className="primary" disabled={!loaded || busy || !!recording || !canRecord()} onClick={record}>
+              {recording ? "Recording…" : "Record video"}
+            </button>
+          </>
         )}
-        <Menu label="Video format" value={format} options={(Object.keys(FORMATS) as Format[]).map((f) => ({ value: f, label: FORMATS[f].label }))} onChange={setFormat} />
-        <button className="primary" disabled={!loaded || busy || !!recording || !canRecord()} onClick={record}>
-          {progress !== null ? "Making video " + Math.floor(progress * 100) + "%" : recording ? "Recording…" : "Record video"}
-        </button>
       </footer>
+      {made && (
+        <div className="band-result" role="dialog" aria-modal="true" aria-label="Your video" onClick={(e) => e.target === e.currentTarget && setMade(null)}>
+          <div className="band-result-box">
+            <video src={made.url + "?" + made.bytes} controls autoPlay playsInline />
+            <div className="band-result-side">
+              <h2 className="band-heading">Video ready</h2>
+              <p className="band-hint">
+                {made.name}
+                {made.bytes ? " · " + sizeOf(made.bytes) : ""}
+              </p>
+              <p className="band-hint">H.264 at 60 fps with AAC sound, as Instagram, TikTok and Shorts take it. A copy went to your Downloads folder.</p>
+              <a className="band-new" href={made.url} download={made.name}>
+                Download again
+              </a>
+              <Chip toggle={false} onClick={() => fetch("/band/reveal?id=" + encodeURIComponent(props.id) + "&name=" + encodeURIComponent(made.name), { method: "POST" })}>Show in Finder</Chip>
+              <button className="primary" onClick={() => setMade(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

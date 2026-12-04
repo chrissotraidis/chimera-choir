@@ -91,8 +91,9 @@ function keepEdits(parts: BandPart[], before: BandPart[], singers?: BandSong["si
   return parts.map((p) => {
     const was = old.get(keyOf(p, parts));
     if (!was) return singers && sung(p) ? { ...p, body: singers === "men" ? "male" : "female" } : p;
-    const lead = /^lead vocal/i;
-    return { ...p, body: was.body, gain: was.gain, name: lead.test(was.name) || lead.test(p.name) ? p.name : was.name };
+    // a name Make gave by number ("Voice 3") is given again by number: kept, two parts could share it
+    const made = /^(lead vocal|(voice|harmony|backing vocal)( \d+)?)$/i;
+    return { ...p, body: was.body, gain: was.gain, name: made.test(was.name) || made.test(p.name) ? p.name : was.name };
   });
 }
 

@@ -199,11 +199,13 @@ async function makeSong(q: URLSearchParams, say: Say): Promise<unknown> {
   const [name, artist] = (q.get("q") ?? "").split(/\s+by\s+/i).map((s) => s.trim());
   if (!name) throw new Error("name a song");
   say("Looking for MIDI files of " + JSON.stringify(name) + " on bitmidi.com and midis101.com");
-  // the files named for the song on both sites (the others the searches turn up are other songs)
+  // the files named for the song on both sites (the others the searches turn up are other songs), less
+  // parodies: Bohemian Rhapsody's "Bohemian Curry" has karaoke lyrics too, other words to the tune
+  const named = (m: { name: string }) => namesSong(m.name, name) && !/parod/i.test(m.name);
   const [bitmidi, midis101] = await Promise.all([search(name).catch(() => []), searchMidis101(name)]);
   const found: Found[] = [
-    ...bitmidi.filter((m) => namesSong(m.name, name)).slice(0, 10).map((m) => ({ ...m, site: "bitmidi.com" })),
-    ...midis101.filter((m) => namesSong(m.name, name)).slice(0, 6).map((m) => ({ ...m, site: "midis101.com" })),
+    ...bitmidi.filter(named).slice(0, 10).map((m) => ({ ...m, site: "bitmidi.com" })),
+    ...midis101.filter(named).slice(0, 6).map((m) => ({ ...m, site: "midis101.com" })),
   ];
   if (!found.length) throw new Error("no MIDI file named for " + JSON.stringify(name) + " on bitmidi.com or midis101.com: try another spelling, or open a MIDI file yourself");
   say("Comparing " + found.length + " MIDI file" + (found.length > 1 ? "s" : ""));

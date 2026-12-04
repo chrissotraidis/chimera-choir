@@ -99,6 +99,11 @@ The song runs at 240 BPM so every part keeps the record's own timing to 31 ms.
   artist with the most entries of the song's length: an original has many reissues, a cover one),
   stretched and moved to fit the arrangement's tempo and intro. The line they fit best sings them,
   even an instrument playing the tune; voices moving with it sing each word at the same moment.
+  Karaoke words on a busy instrument (a piano with the tune in its chords) get a lead of their own:
+  the top note each syllable starts on, else the note another track starts then nearest the tune.
+- **Tempo**: a file that changes tempo keeps every note at its time in seconds, on one grid (the
+  fastest tempo that holds for a tenth of the song); sung at its first tempo, Bohemian Rhapsody's
+  144 BPM sections came out twice as long.
 - **Parts**: each track a head (up to 16), at the file's pitch where a voice can sing it; a voice
   track singing chords becomes two voices; a backing line doubling the lead keeps only where it
   parts from it; drums become a beatbox part.

@@ -1044,8 +1044,8 @@ function BandSongPage(props: { id: string }) {
                     Women
                   </Chip>
                 </div>
-                {song.warnings?.map((w) => (
-                  <p key={w} className="band-error">
+                {song.warnings?.map((w, i) => (
+                  <p key={i} className="band-error">
                     {w}
                   </p>
                 ))}

@@ -17,7 +17,7 @@
  * chorus, the title): they sing the melody's words and rhythm on the chord the other tracks play.
  */
 import { Midi } from "@tonejs/midi";
-import { parseMidi } from "midi-file";
+import { parseMidi, writeMidi } from "midi-file";
 import type { BandPart, BandSong } from "./band.ts";
 
 export interface MidiImport {
@@ -122,6 +122,43 @@ function harmonize(melody: Note[], chords: Uint16Array, scale: number, count: nu
     );
   }
   return voices;
+}
+
+/**
+ * The tune a track's lyrics are sung to. Most karaoke files give the words a track of their own, the
+ * melody; some put them on a busy one (a piano playing the tune in its chords), whose top line is
+ * mostly accompaniment. With more than one and a half notes a syllable, the tune is the top note each
+ * syllable starts on (within a sixteenth), held until the next syllable: on Bohemian Rhapsody's
+ * karaoke file the piano's top line was 783 notes for 481 syllables, 397 of them held vowels. A
+ * syllable the track has no note for takes the note another track (\`others\`) starts then, nearest
+ * the tune's last pitch, else that pitch again: every syllable is sung (32 were "la" without).
+ */
+type RawNote = { ticks: number; durationTicks: number; midi: number };
+function wordsLine(notes: RawNote[], ppq: number, pieces: Piece[], others: RawNote[] = []): Note[] {
+  const top = toLine(notes, ppq, false);
+  if (!pieces.length || top.length <= 1.5 * pieces.length) return top;
+  const step = (ticks: number) => Math.round((ticks / ppq) * STEPS);
+  const steps = (list: RawNote[]) => list.map((n) => ({ start: step(n.ticks), end: step(n.ticks + n.durationTicks), midi: n.midi }));
+  const own = steps(notes), rest = steps(others);
+  const line: Note[] = [];
+  pieces.forEach((p, k) => {
+    const next = pieces[k + 1]?.step ?? Infinity;
+    const last = line[line.length - 1]?.midi;
+    const mine = own.filter((n) => Math.abs(n.start - p.step) <= SIXTEENTH);
+    const theirs = rest.filter((n) => Math.abs(n.start - p.step) <= SIXTEENTH && (last === undefined || Math.abs(n.midi - last) <= 12));
+    const note = mine.length
+      ? mine.reduce((a, b) => (b.midi > a.midi ? b : a))
+      : theirs.length
+        ? theirs.reduce((a, b) => (Math.abs(b.midi - (last ?? b.midi)) < Math.abs(a.midi - (last ?? a.midi)) ? b : a))
+        : last !== undefined
+          ? { start: p.step, end: Math.min(next, p.step + STEPS), midi: last }
+          : null;
+    if (!note || (line.length && line[line.length - 1].start >= note.start)) return;
+    line.push({ start: note.start, end: Math.max(note.start + 1, Math.min(note.end, next)), midi: note.midi });
+  });
+  // one at a time
+  line.forEach((n, i) => i + 1 < line.length && (n.end = Math.min(n.end, line[i + 1].start)));
+  return line;
 }
 
 /**
@@ -312,9 +349,11 @@ function answerLyrics(notes: Note[], lead: Note[], lines: ReturnType<typeof lyri
  * grid; none if fewer than eight words land.
  */
 function borrowLyrics(donor: Uint8Array, lines: { notes: Note[] }[], seconds: number): { pieces: Piece[]; share: number } {
+  donor = steadyTempo(donor, []);
   const midi = new Midi(donor);
   const pieces = lyricPieces(donor, midi.header.ppq);
-  const tunes = midi.tracks.filter((t) => !t.instrument.percussion && t.notes.length >= 8).map((t) => toLine(t.notes, midi.header.ppq, false));
+  const played = midi.tracks.filter((t) => !t.instrument.percussion && t.notes.length >= 8);
+  const tunes = played.map((t) => wordsLine(t.notes, midi.header.ppq, pieces, played.filter((o) => o !== t).flatMap((o) => o.notes)));
   if (!pieces.length || !tunes.length) return { pieces: [], share: 0 };
   const sung = tunes.reduce((a, b) => (lyricMatches(b, pieces) > lyricMatches(a, pieces) ? b : a));
   // the note of the sung line each piece is on (as fitLyrics gives them out), and each piece's word
@@ -681,15 +720,55 @@ function beatText(notes: { ticks: number; midi: number }[], ppq: number, from: n
   return bars.map((b, i) => b + (i % 4 === 3 ? " |\n" : " | ")).join("").replace(/[ |\n]+$/, "");
 }
 
+/**
+ * A file that changes tempo (a ballad that turns into rock, or a sequence played to the record's
+ * rubato) made into one of a single tempo, every event at the same moment in seconds: the song is
+ * sung at one tempo, and its notes would otherwise fall where the beats do at the first tempo (a
+ * 144 BPM section at 72 came out twice as long). The grid is the fastest tempo that holds for a
+ * tenth of the song, so a quick section keeps its 32nds. A file of one tempo comes back as it is.
+ */
+export function steadyTempo(bytes: Uint8Array, warnings: string[]): Uint8Array {
+  const midi = new Midi(bytes);
+  const tempos = midi.header.tempos;
+  if (new Set(tempos.map((t) => Math.round(t.bpm))).size <= 1) return bytes;
+  // how long each tempo (to the nearest BPM) holds, in seconds
+  const held = new Map<number, number>();
+  tempos.forEach((t, i) => {
+    const until = i + 1 < tempos.length ? midi.header.ticksToSeconds(tempos[i + 1].ticks) : midi.duration;
+    held.set(Math.round(t.bpm), (held.get(Math.round(t.bpm)) ?? 0) + Math.max(0, until - midi.header.ticksToSeconds(t.ticks)));
+  });
+  const grid = Math.max(...[...held].filter(([, s]) => s >= 0.1 * midi.duration).map(([bpm]) => bpm), Math.round(tempos[0].bpm));
+  const ppq = midi.header.ppq;
+  const data = parseMidi(bytes);
+  data.tracks = data.tracks.map((track, k) => {
+    let ticks = 0;
+    const timed = track
+      .map((e) => ({ e, at: Math.round(midi.header.ticksToSeconds((ticks += e.deltaTime)) * (grid / 60) * ppq) }))
+      .filter(({ e }) => e.type !== "setTempo");
+    // the one tempo, at the start of the first track
+    if (k === 0) timed.unshift({ e: { deltaTime: 0, meta: true, type: "setTempo", microsecondsPerBeat: Math.round(60e6 / grid) }, at: 0 });
+    let last = 0;
+    return timed.map(({ e, at }) => {
+      const moved = { ...e, deltaTime: at - last };
+      last = at;
+      return moved;
+    });
+  });
+  const lo = Math.round(Math.min(...tempos.map((t) => t.bpm))), hi = Math.round(Math.max(...tempos.map((t) => t.bpm)));
+  warnings.push("The file changes tempo (" + tempos.length + " times, " + lo + " to " + hi + " BPM): each note keeps its time, on a " + grid + " BPM grid.");
+  return new Uint8Array(writeMidi(data));
+}
+
+
 export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; warnings: string[]; borrowed?: number } {
+  const warnings: string[] = [];
+  bytes = steadyTempo(bytes, warnings);
   const midi = new Midi(bytes);
   const ppq = midi.header.ppq;
   const bpm = Math.round((midi.header.tempos[0]?.bpm ?? 120) * 100) / 100;
   const [num, den] = midi.header.timeSignatures[0]?.timeSignature ?? [4, 4];
   const barBeats = (num * 4) / den;
   const barSteps = Math.max(1, Math.round(barBeats * STEPS));
-  const warnings: string[] = [];
-  if (new Set(midi.header.tempos.map((t) => Math.round(t.bpm))).size > 1) warnings.push("The file changes tempo; all of it is sung at " + bpm + " BPM.");
 
   // a sequencer's placeholder name ("Track 11") says nothing: the instrument names the part instead
   for (const t of midi.tracks) if (/^\s*track\s*\d+\s*$/i.test(t.name)) t.name = "";
@@ -745,7 +824,7 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
     const family = t.instrument.family;
     const low = family === "bass";
     // a notation program's default track name ("Staff-3", "Track 2") says nothing: the instrument's does
-    const generic = /^(staff|track|untitled|instrument|part)?[\s_-]*\d*$/i.test(t.name.trim());
+    const generic = /^(staff|track|untitled|instrument|part|music)?[\s_-]*\d*$/i.test(t.name.trim());
     const named = roleOf(track) === "lead" ? "Lead vocal" : roleOf(track) === "backing" ? "Backing vocal" : generic ? t.instrument.name : t.name.trim();
     const name = named.replace(/^./, (c) => c.toUpperCase());
     const vocal = voiceTrack(t, track) || (family === "synth lead" && !hasVoiceTrack && !roleOf(track));
@@ -778,7 +857,17 @@ export function midiToSong(bytes: Uint8Array, o: MidiImport): { song: BandSong; 
     if (!pieces.length) warnings.push("The other file's melody didn't match this one's, so its lyrics couldn't be borrowed.");
   }
   if (pieces.length) {
-    const singer = namedLead ?? lines.reduce<Line | null>((best, l) => (!best || lyricMatches(l.notes, pieces) > lyricMatches(best.notes, pieces) ? l : best), null);
+    let singer = namedLead ?? lines.reduce<Line | null>((best, l) => (!best || lyricMatches(l.notes, pieces) > lyricMatches(best.notes, pieces) ? l : best), null);
+    // the words on a busy instrument (a piano with the tune in its chords): the lead sings the notes
+    // they start on, a part of its own, and the instrument keeps playing
+    if (singer && singer.track >= 0 && !isVoiceLine(singer)) {
+      const others = tracks.filter((t, i) => i !== singer!.track && !t.instrument.percussion).flatMap((t) => t.notes);
+      const tune = crop(wordsLine(tracks[singer.track].notes, ppq, pieces.map((p) => ({ ...p, step: p.step + from })), others));
+      if (tune.length < singer.notes.length && tune.length >= 8) {
+        singer = { name: "Lead vocal", family: "ensemble", notes: tune, low: false, vocal: true, track: -1 };
+        lines.push(singer);
+      }
+    }
     if (singer && (singer === namedLead || lyricMatches(singer.notes, pieces) >= pieces.length / 2)) {
       const lyrics = fitLyrics(singer.notes, pieces, "la", o.syllables);
       if (lyrics) {

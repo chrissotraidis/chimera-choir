@@ -321,8 +321,15 @@ async function loadShow(base: string, transport: Transport, song: BandSong): Pro
     return { name: v.name, track, words: m ? sungWords(m, lyricsToSyllables(m.lyrics)) : null, peak, active: activeTimes(track, peak) };
   });
   await transport.loadTracks(audio);
-  const lead = melodies[0];
-  const captions = lead && voices[0].words && song.parts[0]?.lyrics !== undefined ? captionsOf(lead, voices[0].words) : [];
+  // the captions: the words of the first part and of every part called a lead ("Lead vocal (chorus)":
+  // a song whose lead passes between singers), in time order, each cut off where the next begins
+  const captions = song.parts
+    .flatMap((p, i) => {
+      const m = melodies[i], words = voices[i]?.words;
+      return (i === 0 || /^lead vocal/i.test(p.name)) && p.lyrics !== undefined && m && words ? captionsOf(m, words) : [];
+    })
+    .sort((a, b) => a.start - b.start);
+  captions.forEach((c, i) => i + 1 < captions.length && (c.end = Math.min(c.end, captions[i + 1].start)));
   return { show, voices, captions, version: Date.now() };
 }
 

@@ -42,6 +42,10 @@ On the song's page a head lights while it sings, clicking a head brings its part
 panel, and Space plays and pauses. The home page lists the songs made before, each with a frame of
 its newest video.
 
+A video's captions are the words of the first part and of every part named "Lead vocal…" (Good
+Vibrations passes its lead to "Lead vocal (chorus)", the low voice of "I'm pickin' up good
+vibrations"), in time order.
+
 ## Match a recording (for the lead to sing as the record does)
 
 A MIDI arrangement's tune is a simplification of the singing, and lyric sites time only whole lines,
